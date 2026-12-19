@@ -1,10 +1,86 @@
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from unittest.mock import patch
 
 from accounts.models import TrustedDevice
 from accounts.services.device_service import DeviceService
+from ai_config.models import TrialApplication, TrialApplicationRequest
+
+
+@override_settings(AI_TRIAL_AUTO_GRANT_COUNTRY_CODES=["CN"], AI_TRIAL_DURATION_DAYS=15)
+class DeviceRegistrationAutoTrialTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(username="late-country-user")
+        self.data = {"bundle_id": "com.spark.test", "device_id": "late-country", "country_code": "CN"}
+
+    def register(self, user):
+        return DeviceService.register_device(
+            user=user, data=self.data, explicit_keys=set(self.data), request_id="late-country-test"
+        )
+
+    def test_country_report_after_login_grants_once_without_extending_trial(self):
+        TrustedDevice.objects.create(user=self.user, bundle_id=self.data["bundle_id"], device_id=self.data["device_id"])
+        self.register(self.user)
+        trial = TrialApplication.objects.get(user=self.user)
+        self.assertTrue(trial.is_active_trial())
+        expires_at = trial.expires_at
+        self.register(self.user)
+        trial.refresh_from_db()
+        self.assertEqual(trial.expires_at, expires_at)
+        self.assertEqual(TrialApplicationRequest.objects.filter(user=self.user).count(), 1)
+
+    @override_settings(DEVICE_ACCOUNT_LOGIN_ENABLED=True, DEVICE_ACCOUNT_LOGIN_ALLOWED_BUNDLES=[])
+    def test_register_before_first_device_login_returns_pro(self):
+        from accounts.services.device_login_service import DeviceLoginService
+
+        self.register(None)
+        result = DeviceLoginService.authenticate_and_issue_tokens(
+            bundle_id=self.data["bundle_id"], device_id=self.data["device_id"],
+            device_secret="country-before-login-secret", request_id="country-before-login",
+        )
+        self.assertTrue(result["is_new_user"])
+        self.assertTrue(result["is_pro"])
+        self.assertTrue(TrialApplication.objects.get(user_id=result["user_id"]).is_active_trial())
+
+    def test_anonymous_upgrade_and_new_authenticated_row_both_grant(self):
+        for anonymous in (True, False):
+            with self.subTest(anonymous=anonymous):
+                self.data["device_id"] = str(anonymous)
+                user = get_user_model().objects.create_user(username=f"upgrade-{anonymous}")
+                if anonymous:
+                    self.register(None)
+                result = self.register(user)
+                self.assertTrue(result["created"])
+                self.assertTrue(TrialApplication.objects.get(user=user).is_active_trial())
+                self.assertFalse(TrustedDevice.objects.filter(device_id=self.data["device_id"], user=None).exists())
+
+    def test_anonymous_hint_and_disallowed_country_do_not_grant(self):
+        self.data["user_id"] = self.user.id
+        self.register(None)
+        self.assertFalse(TrialApplication.objects.exists())
+        for country in ("", "US"):
+            with self.subTest(country=country):
+                self.data["device_id"] = f"disallowed-{country}"
+                self.data["country_code"] = country
+                self.register(self.user)
+                self.assertFalse(TrialApplication.objects.filter(user=self.user).exists())
+
+    def test_expired_trial_is_not_regranted(self):
+        from datetime import timedelta
+        from django.utils import timezone
+
+        started_at = timezone.now() - timedelta(days=20)
+        trial = TrialApplication.objects.create(
+            user=self.user, status=TrialApplication.Status.ACTIVE,
+            grant_source=TrialApplication.GrantSource.AUTO,
+            started_at=started_at, expires_at=started_at + timedelta(days=15),
+        )
+        self.register(self.user)
+        trial.refresh_from_db()
+        self.assertFalse(trial.is_active_trial())
+        self.assertEqual(trial.started_at, started_at)
+        self.assertFalse(TrialApplicationRequest.objects.filter(user=self.user).exists())
 
 
 class DeviceServicePushTokenTests(TestCase):

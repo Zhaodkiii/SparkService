@@ -5,6 +5,7 @@ from django.db import IntegrityError, transaction
 
 from common.exceptions import APIError
 from accounts.models import TrustedDevice
+from ai_config.services import TrialService
 
 
 def _s(data: dict, key: str, default: str = "") -> str:
@@ -199,25 +200,6 @@ class DeviceService:
         return DeviceService._anonymous_row(bundle_id=bundle_id, device_id=device_id)
 
     @staticmethod
-    def _upgrade_anonymous_row_to_user(
-        *,
-        anon: TrustedDevice,
-        user,
-        patch: dict[str, Any],
-        explicit_keys: set[str],
-    ) -> TrustedDevice:
-        """匿名行升级为当前用户行（ACCOUNTS-000003）。"""
-        anon.user = user
-        DeviceService._apply_patch_to_row(
-            row=anon,
-            patch=patch,
-            explicit_keys=explicit_keys,
-            reactivate=True,
-        )
-        anon.save()
-        return anon
-
-    @staticmethod
     def _absorb_anonymous_into_user_row(
         *,
         anon: TrustedDevice,
@@ -363,18 +345,8 @@ class DeviceService:
                 obj = user_row
             elif anon is not None:
                 created = True
-                obj = DeviceService._upgrade_anonymous_row_to_user(
-                    anon=anon,
-                    user=user,
-                    patch=patch,
-                    explicit_keys=explicit_keys,
-                )
-                return {
-                    "id": obj.id,
-                    "device_id": obj.device_id,
-                    "bundle_id": obj.bundle_id,
-                    "created": created,
-                }
+                obj = anon
+                obj.user = user
             else:
                 created = True
                 obj = TrustedDevice.objects.create(
@@ -393,6 +365,15 @@ class DeviceService:
                 reactivate=True,
             )
             obj.save()
+
+        if user is not None:
+            # 兼容先登录、后上报国家的客户端；沿用一次性试用规则，重复登记不续期。
+            TrialService.try_grant_auto_trial_for_login_device(
+                user=user,
+                bundle_id=bundle_id,
+                device_id=device_id,
+                request_id=request_id,
+            )
 
         return {
             "id": obj.id,

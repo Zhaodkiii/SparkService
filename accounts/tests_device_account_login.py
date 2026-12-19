@@ -4,6 +4,7 @@ from rest_framework.test import APIClient
 from unittest.mock import patch
 
 from accounts.models import AccountDeviceSession, DeviceLoginCredential, SocialIdentity
+from medical.models import Member, UserMemberBinding
 from accounts.services.account_login_resolution_service import AccountLoginResolutionService
 from accounts.services.device_login_service import DeviceLoginService
 from common.exceptions import APIError
@@ -104,8 +105,8 @@ class DeviceAccountLoginTests(TestCase):
         self.assertEqual(second["account_resolution"], "device_account_login")
         self.assertEqual(User.objects.count(), 1)
 
-    @patch("medical.services.member_binding_service.ensure_device_guest_demo_binding")
-    def test_demo_member_binding_only_runs_when_device_guest_is_created(self, bind_mock):
+    def test_device_guest_does_not_get_demo_member_binding(self):
+        Member.objects.create(id=10, user=User.objects.create_user(username="demo-owner"), name="演示用户")
         first = DeviceLoginService.authenticate_and_issue_tokens(
             bundle_id=self.bundle_id,
             device_id=self.device_id,
@@ -119,9 +120,7 @@ class DeviceAccountLoginTests(TestCase):
             request_id="req-demo-binding-2",
         )
 
-        bind_mock.assert_called_once()
-        self.assertEqual(bind_mock.call_args.kwargs["user"].id, first["user_id"])
-        self.assertEqual(bind_mock.call_args.kwargs["member_id"], 10)
+        self.assertFalse(UserMemberBinding.objects.filter(user_id=first["user_id"], member_id=10).exists())
 
     def test_medicinebox_shares_identity_scope(self):
         first = DeviceLoginService.authenticate_and_issue_tokens(
