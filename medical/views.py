@@ -2704,6 +2704,9 @@ class MedicalReportWorkflowSaveView(_WorkflowBaseAPIView):
         validation_error = self._validate_or_error(report_serializer)
         if validation_error is not None:
             return validation_error
+        _, error = self._resolve_member(request, payload)
+        if error is not None:
+            return error
         report = report_serializer.save(user=request.user)
 
         created_details = []
@@ -2732,6 +2735,7 @@ class MedicalReportWorkflowSaveView(_WorkflowBaseAPIView):
             detail_serializer = MedExamDetailSerializer(data=detail_payload)
             validation_error = self._validate_or_error(detail_serializer)
             if validation_error is not None:
+                transaction.set_rollback(True)
                 return validation_error
             created = detail_serializer.save()
             created_details.append(MedExamDetailSerializer(created).data)

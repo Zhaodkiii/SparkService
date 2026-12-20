@@ -9,6 +9,7 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
+from notification_center.channels import sms_settings
 from django.utils import timezone
 
 try:
@@ -79,11 +80,11 @@ class AliyunSMSProvider:
         return DysmsapiClient(cfg)
 
     @staticmethod
-    def otp_readiness_error() -> str:
+    def otp_readiness_error(bundle_id="") -> str:
         if dysms_models is None or util_models is None:
             return "aliyun_sms_sdk_missing"
-        sign_name = (getattr(settings, "ALIYUN_SMS_SIGN_NAME", "") or "").strip()
-        template_code = (getattr(settings, "ALIYUN_SMS_OTP_TEMPLATE_CODE", "") or "").strip()
+        sign_name = (sms_settings(bundle_id).get("sign") or "").strip()
+        template_code = (sms_settings(bundle_id).get("otp") or "").strip()
         if not sign_name or not template_code:
             return "aliyun_sms_template_not_configured"
         if AliyunSMSProvider._build_client() is None:
@@ -135,11 +136,11 @@ class AliyunSMSProvider:
         return timezone.localtime(dt, timezone=ZoneInfo("Asia/Shanghai"))
 
     @staticmethod
-    def _send_request(*, phone_number: str, template_code: str, template_param: dict[str, Any] | None = None) -> SMSProviderResult:
+    def _send_request(*, bundle_id="", phone_number: str, template_code: str, template_param: dict[str, Any] | None = None) -> SMSProviderResult:
         if dysms_models is None or util_models is None:
             return SMSProviderResult(False, False, "aliyun_sms_sdk_missing")
 
-        sign_name = (getattr(settings, "ALIYUN_SMS_SIGN_NAME", "") or "").strip()
+        sign_name = (sms_settings(bundle_id).get("sign") or "").strip()
         if not sign_name or not template_code:
             return SMSProviderResult(False, False, "aliyun_sms_template_not_configured")
 
@@ -183,7 +184,7 @@ class AliyunSMSProvider:
             "phone_number_masked": AliyunSMSProvider._mask_phone_number(to),
             "template_code": template_code,
             "template_param_keys": sorted(str(key) for key in params.keys()),
-            "template_param": params,
+            "template_param": {k: "[redacted]" for k in params},
         }
 
         if getattr(response, "status_code", 0) == 200 and code == "OK":
@@ -204,33 +205,36 @@ class AliyunSMSProvider:
         )
 
     @staticmethod
-    def send_account_banned(*, phone_number: str) -> SMSProviderResult:
-        template_code = (getattr(settings, "ALIYUN_SMS_ACCOUNT_BANNED_TEMPLATE_CODE", "") or "").strip()
-        return AliyunSMSProvider.send_with_template(
+    def send_account_banned(*, bundle_id="", phone_number: str) -> SMSProviderResult:
+        template_code = (sms_settings(bundle_id).get("banned") or "").strip()
+        return AliyunSMSProvider._send_request(
+            bundle_id=bundle_id,
             phone_number=phone_number,
             template_code=template_code,
             template_param=None,
         )
 
     @staticmethod
-    def send(*, phone_number: str, title: str, body: str) -> SMSProviderResult:
+    def send(*, bundle_id="", phone_number: str, title: str, body: str) -> SMSProviderResult:
         content = (body or "").strip()
         if title:
             content = f"{title} {content}".strip()
-        template_code = (getattr(settings, "ALIYUN_SMS_NOTIFICATION_TEMPLATE_CODE", "") or "").strip()
+        template_code = (sms_settings(bundle_id).get("notification") or "").strip()
         return AliyunSMSProvider._send_request(
+            bundle_id=bundle_id,
             phone_number=phone_number,
             template_code=template_code,
             template_param={"title": title or "", "body": body or "", "content": content},
         )
 
     @staticmethod
-    def send_login_code(*, phone_number: str, code: str) -> SMSProviderResult:
+    def send_login_code(*, bundle_id="", phone_number: str, code: str) -> SMSProviderResult:
         otp_code = (code or "").strip()
         if not otp_code:
             return SMSProviderResult(False, False, "otp_code_missing")
-        template_code = (getattr(settings, "ALIYUN_SMS_OTP_TEMPLATE_CODE", "") or "").strip()
+        template_code = (sms_settings(bundle_id).get("otp") or "").strip()
         return AliyunSMSProvider._send_request(
+            bundle_id=bundle_id,
             phone_number=phone_number,
             template_code=template_code,
             template_param={"code": otp_code},

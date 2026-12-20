@@ -135,6 +135,7 @@ export function fetchUsers(params: {
   q?: string;
   is_active?: string;
   bundle_id?: string;
+  identity_scope?: string;
   date_joined_after?: string;
   date_joined_before?: string;
   last_used_after?: string;
@@ -205,6 +206,7 @@ export function retryDeactivation(deactivationId: number) {
 }
 
 export interface AdminAccessDenyEntry {
+  identity_scope: string;
   id: number;
   dimension: 'user_id' | 'phone' | 'email' | 'device';
   dimension_value: string;
@@ -247,10 +249,10 @@ export function fetchAccessDenyList(params: {
   return http.get<unknown, AccessDenyListResponse>('/api/admin/v1/users/blacklist/', { params });
 }
 
-export function createAccessDenyEntry(payload: AccessDenyCreatePayload) {
+export function createAccessDenyEntry(payload: AccessDenyCreatePayload, identity_scope?: string) {
   return http.post<unknown, { result: Record<string, unknown>; entry: AdminAccessDenyEntry | null }>(
     '/api/admin/v1/users/blacklist/',
-    payload,
+    payload, { params: { identity_scope } },
   );
 }
 

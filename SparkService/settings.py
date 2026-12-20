@@ -12,6 +12,8 @@ https://docs.djangoproject.com/en/6.0/ref/settings/
 
 from datetime import timedelta
 import os
+import json
+from corsheaders.defaults import default_headers
 from pathlib import Path
 
 from celery.schedules import crontab
@@ -38,7 +40,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Load local environment variables from `.env` if present.
 # Secrets like `DB_PASSWORD` must never be committed.
-load_dotenv(BASE_DIR / ".env")
+if os.getenv("DJANGO_SETTINGS_MODULE") != "SparkService.test_settings":
+    load_dotenv(BASE_DIR / ".env")
 
 
 # Quick-start development settings - unsuitable for production
@@ -70,12 +73,12 @@ APPLE_JWKS_TTL_SECONDS = int(os.getenv("APPLE_JWKS_TTL_SECONDS", "3600"))
 APPLE_JWKS_TIMEOUT_SECONDS = int(os.getenv("APPLE_JWKS_TIMEOUT_SECONDS", "8"))
 
 # Sign in with Apple 开发者密钥：移动端与 Web 共用同一套 Team / Key / Private Key。
-# 任一侧未单独配置时，回退到另一侧或 APNs 同名配置。
+# 任一侧未单独配置时，回退到另一侧的登录配置，禁止隐式复用推送密钥。
 _APPLE_TEAM_ID = (
-    os.getenv("APPLE_TEAM_ID") or os.getenv("APPLE_WEB_TEAM_ID") or os.getenv("APNS_TEAM_ID") or ""
+    os.getenv("APPLE_TEAM_ID") or os.getenv("APPLE_WEB_TEAM_ID") or ""
 ).strip()
 _APPLE_KEY_ID = (
-    os.getenv("APPLE_KEY_ID") or os.getenv("APPLE_WEB_KEY_ID") or os.getenv("APNS_KEY_ID") or ""
+    os.getenv("APPLE_KEY_ID") or os.getenv("APPLE_WEB_KEY_ID") or ""
 ).strip()
 _APPLE_PRIVATE_KEY = (os.getenv("APPLE_PRIVATE_KEY") or os.getenv("APPLE_WEB_PRIVATE_KEY") or "").strip()
 APPLE_TEAM_ID = _APPLE_TEAM_ID
@@ -124,7 +127,9 @@ WEB_AUTH_SERVICE_ID = (os.getenv("WEB_AUTH_SERVICE_ID") or "cn.Zhaodk.Health.web
 # Account identity scope: which client bundle_ids share one SocialIdentity namespace.
 # SocialIdentity.bundle_id stores the resolved scope (not necessarily the real client bundle).
 # Bundles absent from this map resolve to themselves.
+TRAVEL_BUNDLE_ID = "cn.zhaodk.TravelDiary"
 ACCOUNT_IDENTITY_SCOPE_ALIASES = {
+    TRAVEL_BUNDLE_ID: TRAVEL_BUNDLE_ID,
     "cn.Zhaodk.Health": "cn.Zhaodk.Health",
     "cn.Zhaodk.MedicineBox": "cn.Zhaodk.Health",
     "cn.Zhaodk.Health.web": "cn.Zhaodk.Health",
@@ -148,8 +153,11 @@ DEVICE_ACCOUNT_LOGIN_ALLOWED_BUNDLES = [
 ALIYUN_ACCESS_KEY_ID = (os.getenv("ALIYUN_ACCESS_KEY_ID") or "").strip()
 ALIYUN_ACCESS_KEY_SECRET = (os.getenv("ALIYUN_ACCESS_KEY_SECRET") or "").strip()
 ALIYUN_STS_ROLE_ARN = (os.getenv("ALIYUN_STS_ROLE_ARN") or "").strip()
+ALIYUN_OCR_STS_ROLE_ARN = os.getenv("ALIYUN_OCR_STS_ROLE_ARN", "").strip() or ALIYUN_STS_ROLE_ARN
 ALIYUN_OSS_BUCKET = (os.getenv("ALIYUN_OSS_BUCKET") or "").strip() or "spark-oss"
 ALIYUN_OSS_REGION = (os.getenv("ALIYUN_OSS_REGION") or "").strip() or "cn-hangzhou"
+# Optional explicit HTTPS host for legacy SparkClient single-PUT uploads.
+LEGACY_SPARK_UPLOAD_HOST = os.getenv("LEGACY_SPARK_UPLOAD_HOST", "").strip()
 ALIYUN_OSS_ENDPOINT = (os.getenv("ALIYUN_OSS_ENDPOINT") or "").strip()
 ALIYUN_STS_DURATION_SECONDS = int(os.getenv("ALIYUN_STS_DURATION_SECONDS", "3600"))
 
@@ -236,9 +244,23 @@ INSTALLED_APPS = [
     'backoffice',
     'subscriptions',
     'zdk_migration',
+    'ai_production',
+    'ai_runtime',
+    'public_experience.apps.PublicExperienceConfig',
+    'diary_presets',
+    'diary_customizations',
+    'print_orders',
+    'regions',
+    'support_center',
+    'material_library',
+    'font_library',
+    'billing',
+
 ]
 
 MIDDLEWARE = [
+    'common.middleware.catalog_cache.CatalogConditionalGetMiddleware',
+    'material_library.middleware.MaterialControlPlaneGuard',
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
@@ -248,6 +270,8 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'common.middleware.request_id_middleware.RequestIdMiddleware',
+    'common.app_scope.BundleContextMiddleware',
+    'file_manager.private_cache.PrivateAttachmentCacheMiddleware',
     'common.middleware.request_logging_middleware.RequestLoggingMiddleware',
 ]
 
@@ -343,7 +367,7 @@ DEFAULT_FILE_STORAGE = "django.core.files.storage.FileSystemStorage"
 # -------------------------
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": (
-        "accounts.auth.authentication.SparkJWTAuthentication",
+        "common.app_scope.ScopedJWTAuthentication",
     ),
     "DEFAULT_PERMISSION_CLASSES": (
         "rest_framework.permissions.IsAuthenticated",
@@ -416,6 +440,9 @@ CELERY_TASK_SOFT_TIME_LIMIT = int(os.getenv("CELERY_TASK_SOFT_TIME_LIMIT", "240"
 # 未显式配置路由的任务统一进入 celery；不要创建一个未被使用的 default 队列。
 CELERY_TASK_DEFAULT_QUEUE = "celery"
 CELERY_TASK_ROUTES = {
+    "support_center.tasks.dispatch_notification": {"queue": "notification.transactional"},
+    "support_center.tasks.cleanup_support_data": {"queue": "cleanup"},
+    "diary_customizations.tasks.dispatch_notification": {"queue": "notification.transactional"},
     "chat_sync.ai_tasks.run_tasks.run_chat": {"queue": "chat.ai"},
     "chat_sync.ai_tasks.run_tasks.resume_chat_run": {"queue": "chat.ai"},
     "chat_sync.ai_tasks.outbox_tasks.relay_chat_event_outbox": {"queue": "chat.events"},
@@ -510,6 +537,12 @@ CHAT_AI_AGENTIC_STREAM_CLASSIFY_CHARS = int(os.getenv("CHAT_AI_AGENTIC_STREAM_CL
 CHAT_AI_AGENTIC_STREAM_CLASSIFY_WINDOW_MS = int(os.getenv("CHAT_AI_AGENTIC_STREAM_CLASSIFY_WINDOW_MS", "150"))
 CHAT_AI_FINAL_TEXT_CHUNK_CHARS = int(os.getenv("CHAT_AI_FINAL_TEXT_CHUNK_CHARS", "160"))
 CELERY_BEAT_SCHEDULE = {
+    "expire-ai-production-usage": {"task": "ai_production.tasks.expire_usage", "schedule": 60.0},
+    "support-center-cleanup": {"task": "support_center.tasks.cleanup_support_data", "schedule": 3600.0, "options": {"queue": "cleanup"}},
+    "print-orders-reconcile-payments": {
+        "task": "print_orders.tasks.reconcile_payments", "schedule": crontab(minute="*/1"),
+        "options": {"queue": "celery"},
+    },
     "chat-ai-relay-events": {
         "task": "chat_sync.ai_tasks.outbox_tasks.relay_chat_event_outbox",
         "schedule": crontab(minute="*/1"),
@@ -808,3 +841,128 @@ LOGGING = {
         "file_manager.api_io": {"handlers": ["console", "file_manager_file"], "level": LOG_LEVEL, "propagate": False},
     },
 }
+
+CORS_ALLOW_HEADERS = (*default_headers, 'idempotency-key', 'x-bundle-id', 'x-billing-session', 'x-request-id')
+# Preset control-plane settings; secrets must only come from environment.
+CUSTOMIZATIONS_OSS_PREFIX = os.getenv("CUSTOMIZATIONS_OSS_PREFIX", "traveldiary/customizations/")
+CUSTOMIZATIONS_ACCEPTING = os.getenv("CUSTOMIZATIONS_ACCEPTING", "true").lower() in ("1", "true", "yes")
+
+DIARY_PRESETS_OSS_PREFIX = os.getenv("DIARY_PRESETS_OSS_PREFIX", "traveldiary/presets/")
+DIARY_PRESETS_UPLOAD_ROLE_ARN = os.getenv("DIARY_PRESETS_UPLOAD_ROLE_ARN", "")
+DIARY_PRESETS_PROCESSOR_TOKEN = os.getenv("DIARY_PRESETS_PROCESSOR_TOKEN", "")
+
+# Local development may manage the resource processor as a separate process.
+# Production keeps the dedicated OSS-region worker unless explicitly enabled.
+DIARY_PRESETS_LOCAL_PROCESSOR_ENABLED = os.getenv("DIARY_PRESETS_LOCAL_PROCESSOR_ENABLED", "false").lower() in {"1", "true", "yes"}
+PRESET_CONTROL_URL = os.getenv("PRESET_CONTROL_URL", "http://127.0.0.1:" + os.getenv("BACKEND_PORT", "2026"))
+
+# 实体印制：商品需后台完成打样确认后启用，支付密钥仅由部署环境注入。
+PRINT_OSS_PREFIX = os.getenv('PRINT_OSS_PREFIX', 'traveldiary/print/')
+for _print_key in ('APPID', 'MCHID', 'SERIAL', 'PRIVATE_KEY_PATH', 'PUBLIC_KEY_ID', 'PUBLIC_KEY_PATH', 'API_V3_KEY', 'NOTIFY_URL'):
+    globals()['PRINT_WXPAY_' + _print_key] = os.getenv('PRINT_WXPAY_' + _print_key, '')
+
+# Browser validates images and creates thumbnails; API performs only HEAD/COPY.
+# Optional emergency switch, no material processing worker is required.
+MATERIAL_UPLOADS_ENABLED = os.getenv('MATERIAL_UPLOADS_ENABLED', 'true').lower() == 'true'
+
+# Public administrative datasets; the provider credential never reaches clients.
+AMAP_WEB_SERVICE_KEY = os.getenv('AMAP_WEB_SERVICE_KEY', '').strip()
+REGIONS_SYNC_ENABLED = os.getenv('REGIONS_SYNC_ENABLED', 'true').lower() == 'true'
+REGIONS_SYNC_DAYS = max(1, int(os.getenv('REGIONS_SYNC_DAYS', '30')))
+REGIONS_CLIENT_CHECK_DAYS = min(30, max(1, int(os.getenv('REGIONS_CLIENT_CHECK_DAYS', '7'))))
+REGIONS_DAILY_REQUEST_BUDGET = max(0, int(os.getenv('REGIONS_DAILY_REQUEST_BUDGET', '4')))
+REGIONS_CDN_BASE_URL = os.getenv('REGIONS_CDN_BASE_URL', '').strip()
+CELERY_BEAT_SCHEDULE['regions-check'] = {'task': 'regions.tasks.check_regions', 'schedule': 3600.0}
+
+# Cross-environment material metadata synchronization (disabled until configured).
+MATERIAL_SYNC_SOURCE_ENABLED = os.getenv('MATERIAL_SYNC_SOURCE_ENABLED', 'false').lower() == 'true'
+MATERIAL_SYNC_RECEIVER_ENABLED = os.getenv('MATERIAL_SYNC_RECEIVER_ENABLED', 'false').lower() == 'true'
+MATERIAL_SYNC_ENVIRONMENT_ID = os.getenv('MATERIAL_SYNC_ENVIRONMENT_ID', '')
+MATERIAL_SYNC_TARGET_BASE_URL = os.getenv('MATERIAL_SYNC_TARGET_BASE_URL', '')
+MATERIAL_SYNC_KEY_ID = os.getenv('MATERIAL_SYNC_KEY_ID', '')
+MATERIAL_SYNC_SECRET = os.getenv('MATERIAL_SYNC_SECRET', '')
+MATERIAL_SYNC_ACCEPTED_KEYS = json.loads(os.getenv('MATERIAL_SYNC_ACCEPTED_KEYS', '{}'))
+CELERY_BEAT_SCHEDULE['material-sync-recovery'] = {'task': 'material_library.tasks.recover_sync_tasks', 'schedule': 30.0}
+
+# Diamond billing: server credentials never leave this process.
+TRAVEL_REVENUECAT_PROJECT_ID = os.getenv('TRAVEL_REVENUECAT_PROJECT_ID', '39ff8161')
+REVENUECAT_APP_ID = os.getenv('REVENUECAT_APP_ID', 'app1a3fe5aada')
+REVENUECAT_MEMBER_ENTITLEMENT_ID = os.getenv('REVENUECAT_MEMBER_ENTITLEMENT_ID', 'entlbddbd128dd')
+REVENUECAT_V2_SECRET = os.getenv('REVENUECAT_V2_SECRET', '')
+REVENUECAT_PUBLIC_KEY = os.getenv('REVENUECAT_PUBLIC_KEY', '')
+REVENUECAT_WEBHOOK_AUTH = os.getenv('REVENUECAT_WEBHOOK_AUTH', '')
+REVENUECAT_CONFIRMED_REPLAY_SECONDS = int(os.getenv('REVENUECAT_CONFIRMED_REPLAY_SECONDS', '0'))
+BILLING_BUNDLE_ID = TRAVEL_BUNDLE_ID
+BILLING_APPLE_APP_ID = 6824512234
+BILLING_APPLE_ROOTS_DIR = BASE_DIR / 'billing' / 'certificates'
+DIAMOND_RECHARGE_ENABLED = os.getenv('DIAMOND_RECHARGE_ENABLED', 'false').lower() == 'true'
+DIAMOND_REDEMPTION_ENABLED = os.getenv('DIAMOND_REDEMPTION_ENABLED', 'false').lower() == 'true'
+DIAMOND_CUSTOMIZATION_ENABLED = os.getenv('DIAMOND_CUSTOMIZATION_ENABLED', 'false').lower() == 'true'
+MEMBERSHIP_SALES_ENABLED = os.getenv('MEMBERSHIP_SALES_ENABLED', 'false').lower() == 'true'
+
+CELERY_BEAT_SCHEDULE['billing-recovery'] = {'task': 'billing.tasks.process_pending', 'schedule': 30.0}
+
+BILLING_SANDBOX_SALES_ENABLED = os.getenv('BILLING_SANDBOX_SALES_ENABLED', 'false').lower() == 'true'
+
+# Explicitly enabled only on the local test server; never copy into production.
+BILLING_TEST_POLICY_CHANGES_ENABLED = os.getenv('BILLING_TEST_POLICY_CHANGES_ENABLED', 'false').lower() == 'true'
+
+# Font control plane: processor runs on an independent operator host, never on this API server.
+FONT_OSS_PREFIX = os.getenv('FONT_OSS_PREFIX', 'traveldiary/fonts/development/')
+FONT_PROCESSOR_TOKEN = os.getenv('FONT_PROCESSOR_TOKEN', '')
+
+CELERY_BEAT_SCHEDULE['font-sync-recovery'] = {'task': 'font_library.tasks.recover_sync_tasks', 'schedule': 30.0}
+
+CELERY_BEAT_SCHEDULE['preset-sync-recovery'] = {'task': 'diary_presets.tasks.recover_sync_tasks', 'schedule': 30.0}
+
+CELERY_IMPORTS = (
+    'chat_sync.ai_tasks.run_tasks', 'chat_sync.ai_tasks.outbox_tasks',
+    'chat_sync.ai_tasks.recovery_tasks', 'backoffice.content_sync',
+)
+CELERY_BEAT_SCHEDULE['content-sync-recovery'] = {'task': 'backoffice.content_sync.recover_batches', 'schedule': 30.0}
+
+# Pagination snapshots must survive worker changes and application restarts.
+# Dedicated namespace/database; never fall back to per-process memory in production.
+CACHES = globals().get('CACHES', {'default': {'BACKEND': 'django.core.cache.backends.locmem.LocMemCache'}})
+CACHES['material_pagination'] = {
+    'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+    'LOCATION': os.getenv('MATERIAL_PAGINATION_REDIS_URL', 'redis://127.0.0.1:6379/2'),
+    'KEY_PREFIX': 'traveldiary:material-pagination:v2',
+    'TIMEOUT': 1800,
+    'OPTIONS': {'socket_connect_timeout': 2, 'socket_timeout': 2},
+}
+
+# Optional environment namespace when personal stickers share one OSS bucket.
+USER_STICKER_OSS_ENV_PREFIX = os.getenv("USER_STICKER_OSS_ENV_PREFIX", "").strip("/")
+
+# AI direct-connect configuration: explicit per-deployment secrets, never SECRET_KEY fallback.
+AI_RUNTIME_ALLOWED_HOSTS = [v.strip() for v in os.getenv("AI_RUNTIME_ALLOWED_HOSTS", "ark.cn-beijing.volces.com").split(",") if v.strip()]
+AI_RUNTIME_ENCRYPTION_KEYS = [v.strip() for v in os.getenv("AI_RUNTIME_ENCRYPTION_KEYS", "").split(",") if v.strip()]
+AI_RUNTIME_REQUIRE_CAPABILITIES = os.getenv("AI_RUNTIME_REQUIRE_CAPABILITIES", "false").lower() == "true"
+
+AI_RUNTIME_TEST_DOH_FALLBACK = os.getenv("AI_RUNTIME_TEST_DOH_FALLBACK", "false").lower() == "true"
+
+CELERY_BEAT_SCHEDULE['invitation-recovery'] = {'task': 'public_experience.tasks.process_invitation_rewards', 'schedule': 30.0}
+
+# Backend deployment and Apple sandbox are separate dimensions.
+BILLING_DEPLOYMENT = os.getenv('BILLING_DEPLOYMENT', 'production')
+if BILLING_DEPLOYMENT not in ('production', 'development'):
+    raise ValueError('Invalid BILLING_DEPLOYMENT')
+BILLING_DEV_RELAY_URL = os.getenv('BILLING_DEV_RELAY_URL', '')
+BILLING_RELAY_TOKEN = os.getenv('BILLING_RELAY_TOKEN', '')
+
+CELERY_BEAT_SCHEDULE['billing-dev-delivery'] = {'task': 'billing.tasks.deliver_development_webhooks', 'schedule': 30.0}
+
+# Shared across API workers and Celery: serialize RevenueCat reads and honor 429 backoff.
+CACHES['billing'] = {
+    'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+    'LOCATION': os.getenv('BILLING_REDIS_URL', CELERY_BROKER_URL),
+    'KEY_PREFIX': 'traveldiary:billing:v1',
+    'OPTIONS': {'socket_connect_timeout': 2, 'socket_timeout': 2},
+}
+
+ADDITIONAL_CLIENT_BUNDLES = tuple(v.strip() for v in os.getenv('ADDITIONAL_CLIENT_BUNDLES','').split(',') if v.strip())
+
+# Bind a bundle to a named profile. Credential values stay in environment variables.
+APP_CHANNEL_BINDINGS = json.loads(os.getenv('APP_CHANNEL_BINDINGS', '{}'))
+CHANNEL_PROFILES = json.loads(os.getenv('CHANNEL_PROFILES', '{}'))

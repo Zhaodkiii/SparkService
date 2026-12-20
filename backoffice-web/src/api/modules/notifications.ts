@@ -254,6 +254,7 @@ export function deleteNotificationTemplate(templateId: number) {
 }
 
 export function previewNotification(payload: {
+  bundle_id?: string;
   template_id?: number | null;
   user_id?: number | null;
   title?: string;
@@ -267,6 +268,7 @@ export function previewNotification(payload: {
 }
 
 export function createNotificationCampaign(payload: {
+  bundle_id: string;
   campaign_name?: string;
   template_id?: number | null;
   user_id?: number | null;
@@ -319,6 +321,27 @@ export function fetchNotificationAnalytics(params?: { window_days?: number }) {
   return http.get<unknown, NotificationAnalytics>('/api/admin/v1/notification-center/analytics/', { params });
 }
 
+export interface ChannelBinding {
+  bundle_id: string;
+  channel: string;
+  alias: string;
+  configured: boolean;
+  environments: string[];
+}
+
 export function fetchNotificationChannelSettings() {
-  return http.get<unknown, { channels: NotificationChannelSetting[] }>('/api/admin/v1/notification-center/channel-settings/');
+  return http.get<unknown, { channels: NotificationChannelSetting[]; bindings?: ChannelBinding[] }>('/api/admin/v1/notification-center/channel-settings/');
+}
+
+export interface ApplicationOverview {
+  bundle_id: string;
+  identity_scope: string;
+  bindings: (Omit<ChannelBinding, 'bundle_id'> & {
+    source: 'legacy' | 'explicit' | 'none';
+    missing: string[];
+  })[];
+}
+
+export function fetchApplications() {
+  return http.get<unknown, { items: ApplicationOverview[] }>('/api/admin/v1/applications/');
 }

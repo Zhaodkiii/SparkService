@@ -1,0 +1,90 @@
+[
+  {
+    "model": "auth.user",
+    "pk": 41,
+    "fields": {
+      "password": "!DggqxHLG8XFm1UISHnXvnVBKkG4XBuIBJ4WkTTBy",
+      "last_login": null,
+      "is_superuser": false,
+      "username": "synthetic_travel_guest",
+      "first_name": "",
+      "last_name": "",
+      "email": "",
+      "is_staff": false,
+      "is_active": true,
+      "date_joined": "2026-01-01T00:00:00Z",
+      "groups": [],
+      "user_permissions": []
+    }
+  },
+  {
+    "model": "accounts.accountprofile",
+    "pk": 51,
+    "fields": {
+      "user": 41,
+      "updated_at": "2026-01-01T00:00:00Z",
+      "created_at": "2026-01-01T00:00:00Z"
+    }
+  },
+  {
+    "model": "accounts.socialidentity",
+    "pk": 61,
+    "fields": {
+      "user": 41,
+      "provider": "device",
+      "provider_uid": "synthetic-local-travel-001",
+      "bundle_id": "cn.zhaodk.TravelDiary",
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  },
+  {
+    "model": "accounts.devicelogincredential",
+    "pk": 71,
+    "fields": {
+      "identity_scope": "cn.zhaodk.TravelDiary",
+      "device_id": "synthetic-local-travel-001",
+      "secret_hash": "md5$sSO7p6Yf4EuTEeKa5RzRuT$155904b17e1a31f0969bd3c2902fa590",
+      "status": "active",
+      "failed_attempts": 0,
+      "locked_until": null,
+      "last_used_at": null,
+      "last_used_ip": "",
+      "revoked_at": null,
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  },
+  {
+    "model": "accounts.trusteddevice",
+    "pk": 81,
+    "fields": {
+      "user": 41,
+      "bundle_id": "cn.zhaodk.TravelDiary",
+      "device_id": "synthetic-local-travel-001",
+      "push_environment": "",
+      "push_token": "",
+      "notifications_enabled": false,
+      "app_version": "",
+      "build_version": "",
+      "bundle_identifier": "",
+      "platform": "",
+      "system_version": "",
+      "device_model": "",
+      "device_model_name": "",
+      "device_name": "",
+      "screen_size": "",
+      "screen_scale": null,
+      "time_zone": "",
+      "language_code": "",
+      "region_code": "",
+      "country_code": "",
+      "is_simulator": false,
+      "verified": false,
+      "first_seen": "2026-01-01T00:00:00Z",
+      "last_seen": "2026-01-01T00:00:00Z",
+      "request_id": "",
+      "is_revoked": false
+    }
+  }
+]

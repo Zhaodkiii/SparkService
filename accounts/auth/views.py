@@ -4,12 +4,11 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework import status
-from django.contrib.auth import get_user_model
 from rest_framework_simplejwt.serializers import TokenRefreshSerializer as SimpleJWTTokenRefreshSerializer
-from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from accounts.auth.authentication import SparkJWTAuthentication
+from django.conf import settings
+from django.contrib.auth import get_user_model
 from accounts.auth.serializers import (
     AppleLoginSerializer,
     DeviceLoginSerializer,
@@ -20,6 +19,7 @@ from accounts.auth.serializers import (
     WebPhoneOTPVerifySerializer,
 )
 from accounts.models import LoginAudit
+from accounts.services.identity_scope_service import IdentityScopeService
 from accounts.services.device_login_service import DeviceLoginService
 from accounts.services.login_audit_service import LoginAuditService
 from accounts.services.device_session_service import DeviceSessionService
@@ -71,6 +71,7 @@ class PasswordLoginView(APIView):
                 "provider": "password",
             },
         )
+        result.update(access=result["access_token"], refresh=result["refresh_token"])
         return success_response(result, msg="login_success", code=0, status_code=status.HTTP_200_OK)
 
 
@@ -88,7 +89,7 @@ class TokenRefreshView(APIView):
         serializer.is_valid(raise_exception=True)
 
         provided_refresh = serializer.validated_data["refresh_token"]
-        bundle_id = serializer.validated_data.get("bundle_id", "") or ""
+        bundle_id = serializer.validated_data.get("bundle_id") or getattr(request, "client_bundle", "")
         device_id = serializer.validated_data.get("device_id", "") or ""
         meta = request.META
         ip_address = meta.get("HTTP_X_FORWARDED_FOR", meta.get("REMOTE_ADDR", "")) or ""
@@ -133,6 +134,8 @@ class TokenRefreshView(APIView):
                 status_code=status.HTTP_401_UNAUTHORIZED,
             )
         if WebSessionService.claims_require_web_session(refresh_claims):
+            if bundle_id and bundle_id != settings.WEB_AUTH_SERVICE_ID:
+                raise APIError("bundle_id mismatch", code=40107, status_code=401)
             user, session, _claims = WebSessionService.validate_refresh_request(
                 refresh_token_str=provided_refresh,
             )
@@ -158,6 +161,11 @@ class TokenRefreshView(APIView):
             )
 
         if not DeviceSessionService.claims_require_device_session(refresh_claims):
+            # Legacy unscoped refresh is reserved for the existing staff login.
+            user_id = refresh_claims.get("user_id")
+            if (bundle_id or refresh_claims.get("bundle_id") or not user_id
+                    or not get_user_model().objects.filter(pk=user_id, is_active=True, is_staff=True).exists()):
+                raise APIError("session_reauth_required", code=40104, status_code=401)
             simplejwt_serializer = SimpleJWTTokenRefreshSerializer(data={"refresh": provided_refresh})
             try:
                 simplejwt_serializer.is_valid(raise_exception=True)
@@ -225,80 +233,22 @@ class TokenRefreshView(APIView):
 
 
 class TokenObtainUnifiedView(APIView):
-    """
-    统一登录签发Token接口
-    逻辑：账号密码校验 -> simplejwt生成双Token -> 从refresh载荷解析用户ID -> 校验用户状态 -> 返回标准化token结构
-    开放匿名访问，无需携带登录鉴权头
-    """
-    # 放行所有请求，无需登录鉴权
+    """Legacy field names only. Issue the same scoped device session."""
     permission_classes = [AllowAny]
     authentication_classes = []
 
     def post(self, request):
-        """
-        POST 登录获取 access/refresh 令牌
-        :param request: 请求体携带username/password
-        :return: user_id + access_token + refresh_token 标准化返回
-        错误码：
-            40101：账号密码错误、序列化校验失败
-            40102：refresh令牌解析异常、过期、篡改无效
-            40103：用户不存在或账号已禁用
-        """
-        # 实例化simplejwt账号密码序列化器
-        username = (request.data.get("username") or "").strip()
-        parsed = AccessControlService.parse_identifier_for_deny(username)
-        AccessControlService.check(
-            email=parsed.get("email", ""),
-            phone=parsed.get("phone", ""),
-            provider=LoginAudit.LoginProvider.PASSWORD,
-            request_id=getattr(request, "request_id", "") or "",
-            ip_address=request.META.get("HTTP_X_FORWARDED_FOR", request.META.get("REMOTE_ADDR", "")) or "",
-            user_agent=request.META.get("HTTP_USER_AGENT", "") or "",
+        data = request.data.copy()
+        data["identifier"] = data.get("username") or data.get("identifier", "")
+        serializer = PasswordLoginSerializer(data=data)
+        serializer.is_valid(raise_exception=True)
+        result = LoginService.authenticate_and_issue_tokens(
+            **serializer.validated_data,
+            ip_address=request.META.get("HTTP_X_FORWARDED_FOR", request.META.get("REMOTE_ADDR", "")),
+            user_agent=request.META.get("HTTP_USER_AGENT", ""),
+            request_id=getattr(request, "request_id", ""),
         )
-        serializer = TokenObtainPairSerializer(data=request.data)
-        try:
-            # 校验账号密码，失败直接抛异常
-            serializer.is_valid(raise_exception=True)
-        except Exception:
-            # 账号/密码错误，自定义错误返回
-            raise APIError("Invalid credentials", code=40101, status_code=status.HTTP_401_UNAUTHORIZED)
-
-        # 校验通过，取出序列化生成的access、refresh原始token
-        data = serializer.validated_data
-        refresh_token = data["refresh"]
-        try:
-            # 用refresh_token反解析JWT载荷，提取user_id
-            refresh = RefreshToken(refresh_token)
-            user_id = int(refresh["user_id"])
-        except Exception:
-            # refresh令牌非法、过期、被篡改
-            raise APIError("token_not_valid", code=40102, status_code=status.HTTP_401_UNAUTHORIZED)
-
-        # 根据user_id查询用户，仅查id、is_active字段优化性能
-        user = get_user_model().objects.filter(id=user_id).only("id", "is_active").first()
-        # 用户不存在 / 用户被禁用
-        if not user or not user.is_active:
-            raise APIError("user_inactive", code=40103, status_code=status.HTTP_401_UNAUTHORIZED)
-
-        AccessControlService.check(
-            user_id=user.id,
-            email=user.email or "",
-            provider=LoginAudit.LoginProvider.PASSWORD,
-            request_id=getattr(request, "request_id", "") or "",
-            ip_address=request.META.get("HTTP_X_FORWARDED_FOR", request.META.get("REMOTE_ADDR", "")) or "",
-            user_agent=request.META.get("HTTP_USER_AGENT", "") or "",
-        )
-
-        # 组装统一格式Token返回体
-        return Response(
-            {
-                "user_id": user_id,
-                "access_token": data["access"],
-                "refresh_token": refresh_token,
-                "token_type": "Bearer",
-            },
-            status=status.HTTP_200_OK,
-        )
+        return Response({key: result[key] for key in ("user_id", "access_token", "refresh_token", "token_type")})
 
 
 # 苹果第三方登录接口视图
@@ -399,6 +349,8 @@ class WebAppleLoginView(APIView):
             "Web Apple 登录接口请求开始",
             extra={"action": "auth.apple.web.login", "path": request.path, "method": request.method, "request_id": request_id},
         )
+        if getattr(request, "client_bundle", "") not in ("", settings.WEB_AUTH_SERVICE_ID):
+            raise APIError("bundle_id mismatch", code=40044, status_code=400)
         serializer = WebAppleLoginSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -460,6 +412,8 @@ class WebPhoneOTPRequestView(APIView):
 
     def post(self, request):
         request_id = getattr(request, "request_id", "") or ""
+        if getattr(request, "client_bundle", "") not in ("", settings.WEB_AUTH_SERVICE_ID):
+            raise APIError("bundle_id mismatch", code=40044, status_code=400)
         serializer = WebPhoneOTPRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -491,6 +445,8 @@ class WebPhoneOTPVerifyView(APIView):
 
     def post(self, request):
         request_id = getattr(request, "request_id", "") or ""
+        if getattr(request, "client_bundle", "") not in ("", settings.WEB_AUTH_SERVICE_ID):
+            raise APIError("bundle_id mismatch", code=40044, status_code=400)
         serializer = WebPhoneOTPVerifySerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -601,7 +557,6 @@ class LogoutView(APIView):
     设备 token 沿用单设备退出语义；两者互不影响。
     """
 
-    authentication_classes = [SparkJWTAuthentication]
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
@@ -662,6 +617,9 @@ class CurrentSessionView(APIView):
             },
         )
         payload = LoginService.build_current_session(user=request.user)
+        claims = DeviceSessionService._claims_from_validated_token(request.auth)
+        bundle = settings.WEB_AUTH_SERVICE_ID if WebSessionService.claims_require_web_session(claims) else claims.get("bundle_id", "")
+        payload.update(bundle_id=bundle, identity_scope=IdentityScopeService.scope_for_user(request.user), session_revision=2)
         flow_logger.info(
             "获取当前会话成功",
             extra={

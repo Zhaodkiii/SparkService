@@ -31,6 +31,7 @@ class TrustedDevice(models.Model):
     user = models.ForeignKey(User, null=True, blank=True, related_name="trusted_devices", on_delete=models.SET_NULL, db_comment="关联 Django User；NULL=匿名冷启动画像，非 NULL=该用户设备行（与匿名行并存，不改绑匿名行）")
     bundle_id = models.CharField(max_length=255, db_index=True, default="", db_comment="应用维度分组键；用户设备行与 device_id、user 共同唯一")
     device_id = models.CharField(max_length=255, db_index=True, db_comment="客户端安装级稳定设备标识（如 Keychain UUID）；允许同一安装保留多个用户历史行")
+    push_environment = models.CharField(max_length=16, blank=True, default="", choices=[("production", "production"), ("sandbox", "sandbox")])
     push_token = models.CharField(max_length=512, blank=True, default="", db_comment="APNs/FCM 等设备推送令牌（十六进制或供应商格式），可空")
     notifications_enabled = models.BooleanField(default=False, db_comment="用户是否在系统设置中允许本应用通知（客户端上报）")
     app_version = models.CharField(max_length=50, blank=True, default="", db_comment="面向用户的应用版本号（如 Marketing 版本）")
@@ -275,6 +276,8 @@ class DeviceLoginCredential(models.Model):
 
 
 class EmailOTP(models.Model):
+    legacy_session_binding = models.CharField(max_length=96, blank=True, default="")
+    scene = models.CharField(max_length=64, default="login")
     otp_id = models.CharField(max_length=64, unique=True, db_index=True)
     email = models.EmailField(db_index=True)
     code_hash = models.CharField(max_length=64, db_index=True)
@@ -351,6 +354,7 @@ class PhoneOTP(models.Model):
 
 
 class AccountDeactivation(models.Model):
+    identity_scope = models.CharField(max_length=128, blank=True, default="")
     class DeactivationState(models.TextChoices):
         REQUESTED = "requested"
         SCHEDULED = "scheduled"
@@ -459,6 +463,7 @@ class AccessDenyEntry(models.Model):
         ADMIN = "admin", "后台手动"
         AUTO_EXPAND = "auto_expand", "用户封禁自动展开"
 
+    identity_scope = models.CharField(max_length=128, default="cn.Zhaodk.Health", db_index=True)
     dimension = models.CharField(max_length=32, choices=Dimension.choices, db_index=True)
     dimension_value = models.CharField(max_length=255, db_index=True)
     reason_code = models.CharField(max_length=64, default="account_banned", db_index=True)
@@ -521,4 +526,24 @@ class AccessDenyHit(models.Model):
             models.Index(fields=["created_at", "id"]),
             models.Index(fields=["hit_dimension", "hit_value"]),
             models.Index(fields=["deny_entry", "created_at"]),
+        ]
+
+
+class TravelImportMap(models.Model):
+    """Stable IDs from the TravelDiary snapshot, shared across local batches."""
+
+    batch_id = models.CharField(max_length=64, db_index=True)
+    model_label = models.CharField(max_length=100)
+    source_pk = models.CharField(max_length=64)
+    target_pk = models.CharField(max_length=64)
+    identity_scope = models.CharField(max_length=128)
+    source_digest = models.CharField(max_length=64)
+    target_digest = models.CharField(max_length=64)
+    username_alias = models.CharField(max_length=150, null=True, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["model_label", "source_pk"], name="uniq_travel_source"),
+            models.UniqueConstraint(fields=["model_label", "target_pk"], name="uniq_travel_target"),
         ]

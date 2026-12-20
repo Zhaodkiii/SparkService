@@ -12,7 +12,6 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from django.contrib.auth import get_user_model
-from django.conf import settings
 from django.core.cache import cache
 from django.template.loader import render_to_string
 from django.db import transaction
@@ -21,6 +20,8 @@ from django.utils import timezone
 
 from accounts.infrastructure.apns_provider import APNsProvider
 from accounts.infrastructure.email_provider import EmailProvider
+from notification_center.channels import device_topic, permitted_device, mail_settings, sms_settings
+from accounts.services.identity_scope_service import IdentityScopeService as Identity
 from accounts.infrastructure.sms_provider import AliyunSMSProvider
 from accounts.models import AccountDeviceSession, PhoneOTP, SocialIdentity, TrustedDevice
 from accounts.services.device_session_service import DeviceSessionService
@@ -321,19 +322,21 @@ class NotificationCenterService:
         }
 
     @staticmethod
-    def _email_otp_context(*, email: str, code: str, expires_at, request_id: str = "") -> dict[str, Any]:
+    def _email_otp_context(*, bundle_id="", email: str, code: str, expires_at, request_id: str = "") -> dict[str, Any]:
         now = timezone.now()
         expiry_at = expires_at or (now + timedelta(minutes=5))
         expires_in_seconds = max(0, int((expiry_at - now).total_seconds()))
         expires_in_minutes = max(1, math.ceil(expires_in_seconds / 60))
+        cfg = mail_settings(bundle_id)
         return {
-            "brand_name": "DreamWhale",
-            "subject": "【DreamWhale】您的账号安全验证码",
+            "brand_name": cfg.get("brand", ""),
+            "sender": cfg.get("sender", ""),
+            "subject": "【%s】您的账号安全验证码" % cfg.get("brand", ""),
             "email": email,
             "code": code,
             "expires_at": expiry_at,
             "expires_minutes": expires_in_minutes,
-            "support_url": "https://dreamwhale.top",
+            "support_url": cfg.get("support_url", ""),
             "request_id": request_id,
         }
 
@@ -491,12 +494,15 @@ class NotificationCenterService:
         return row
 
     @staticmethod
-    def get_overview(*, window_days: int = 7) -> dict[str, Any]:
+    def get_overview(*, window_days: int = 7, visible_messages=None) -> dict[str, Any]:
         window_days = max(1, min(int(window_days or 7), 30))
         since = timezone.now() - timedelta(days=window_days)
         messages = NotificationMessage.objects.filter(created_at__gte=since)
         deliveries = ChannelDelivery.objects.filter(created_at__gte=since)
 
+        if visible_messages is not None:
+            messages = messages.filter(pk__in=visible_messages)
+            deliveries = deliveries.filter(message__in=messages)
         message_agg = messages.aggregate(
             total=Count("id"),
             sent=Count("id", filter=Q(status=NotificationMessage.Status.SENT)),
@@ -616,6 +622,7 @@ class NotificationCenterService:
     def _filter_user_queryset(
         *,
         q: str = "",
+        bundle_id: str = "",
         only_enabled: bool = True,
         has_email: bool | None = None,
         has_sms: bool | None = None,
@@ -645,18 +652,39 @@ class NotificationCenterService:
         elif has_sms is False:
             queryset = queryset.exclude(id__in=NotificationCenterService._phone_identity_queryset().values("user_id"))
 
+        devices = AccountDeviceSession.objects.filter(
+            status=AccountDeviceSession.Status.ACTIVE,
+            trusted_device__notifications_enabled=True,
+            trusted_device__is_revoked=False,
+        )
+        if bundle_id:
+            devices = NotificationCenterService._sessions_for_bundle(devices, bundle_id)
+        push = devices.exclude(trusted_device__push_token="").values("user_id")
         if has_apns is True:
-            queryset = queryset.filter(NotificationCenterService._q_user_has_push_capable_apns())
+            queryset = queryset.filter(id__in=push)
         elif has_apns is False:
-            queryset = queryset.exclude(NotificationCenterService._q_user_has_push_capable_apns())
+            queryset = queryset.exclude(id__in=push)
 
         if only_enabled:
-            queryset = queryset.filter(NotificationCenterService._q_user_has_any_notifiable_channel())
+            queryset = queryset.filter(
+                Q(id__in=devices.values("user_id")) |
+                NotificationCenterService._q_user_has_email_channel() |
+                NotificationCenterService._q_user_has_sms_channel()
+            )
 
         return queryset.distinct()
 
     @staticmethod
-    def list_notification_users(*, q: str = "", page: int = 1, page_size: int = 20, only_enabled: bool = True, has_email: bool | None = None, has_sms: bool | None = None, has_apns: bool | None = None, is_active: bool | None = None) -> dict[str, Any]:
+    def _sessions_for_bundle(sessions, bundle_id):
+        # Apply the same package rules to audience selection and device counts.
+        health = Identity.resolve(bundle_id) == Identity.HEALTH
+        matches = Q(trusted_device__bundle_id=bundle_id, trusted_device__bundle_identifier__in=["", bundle_id])
+        if health:
+            matches |= Q(trusted_device__bundle_id="", trusted_device__bundle_identifier=bundle_id)
+        return sessions.filter(matches, bundle_id__in=["", bundle_id] if health else [bundle_id])
+
+    @staticmethod
+    def list_notification_users(*, visible_users=None, bundle_id="", q: str = "", page: int = 1, page_size: int = 20, only_enabled: bool = True, has_email: bool | None = None, has_sms: bool | None = None, has_apns: bool | None = None, is_active: bool | None = None) -> dict[str, Any]:
         page = _coerce_positive_int(page, default=1)
         page_size = _coerce_positive_int(page_size, default=20, maximum=100)
         only_enabled = _coerce_bool(only_enabled, default=True)
@@ -667,12 +695,15 @@ class NotificationCenterService:
 
         queryset = NotificationCenterService._filter_user_queryset(
             q=q,
+            bundle_id=bundle_id,
             only_enabled=only_enabled,
             has_email=has_email,
             has_sms=has_sms,
             has_apns=has_apns,
             is_active=is_active,
         )
+        if visible_users is not None:
+            queryset = queryset.filter(pk__in=visible_users)
         total = queryset.count()
         offset = max(page - 1, 0) * page_size
         rows = list(queryset[offset : offset + page_size])
@@ -690,9 +721,11 @@ class NotificationCenterService:
             )
             .select_related("trusted_device")
         )
+        if bundle_id:
+            active_sessions = NotificationCenterService._sessions_for_bundle(active_sessions, bundle_id)
         for session in active_sessions:
             device = session.trusted_device
-            if device is None:
+            if device is None or (bundle_id and not permitted_device(device, bundle_id)):
                 continue
             has_push = bool((device.push_token or "").strip())
             stats_map[session.user_id] = {
@@ -746,6 +779,7 @@ class NotificationCenterService:
 
         filters = filters or {}
         queryset = NotificationCenterService._filter_user_queryset(
+            bundle_id=filters.get("bundle_id", ""),
             q=(filters.get("q") or "").strip(),
             only_enabled=bool(filters.get("only_enabled", False)),
             has_email=filters.get("has_email"),
@@ -1197,11 +1231,15 @@ class NotificationCenterService:
         if existing is not None:
             return existing
         active_device = DeviceSessionService.apns_trusted_device_for_user(user=user)
-        devices = [active_device] if active_device else []
+        target = (payload or {}).get("bundle_id") or ""
+        current_topic = device_topic(active_device)
+        if not target and not Identity.is_travel(current_topic):
+            target = current_topic
+        devices = [active_device] if permitted_device(active_device, target) else []
         details: list[dict[str, Any]] = []
         success_count = 0
         failure_count = 0
-        topic = (payload.get("apns_topic") or "").strip() if isinstance(payload, dict) else ""
+        topic = target
         provider_message_id = ""
 
         if not devices:
@@ -1295,7 +1333,7 @@ class NotificationCenterService:
                 title=title,
                 body=body,
                 payload=payload,
-                topic=topic or (dev.bundle_identifier or dev.bundle_id or ""),
+                topic=topic, environment=getattr(dev, 'push_environment', ''),
             )
             if ok:
                 success_count += 1
@@ -1426,6 +1464,9 @@ class NotificationCenterService:
             topic_key=topic_key,
             endpoint_hmac=endpoint.address_hmac,
         )
+        sender = mail_settings((payload or {}).get("bundle_id", "")).get("sender")
+        if not sender:
+            suppression_reason = "email_binding_missing"
         if suppression_reason:
             message = NotificationMessage.objects.create(
                 campaign_id=campaign_id,
@@ -1456,7 +1497,7 @@ class NotificationCenterService:
             )
 
         ok, reason, provider_message_id, smtp_detail = EmailProvider.send_notification(
-            email=to, title=title, body=body, request_id=request_id
+            email=to, title=title, body=body, request_id=request_id, sender=sender
         )
         err_msg = ""
         if not ok:
@@ -1592,7 +1633,7 @@ class NotificationCenterService:
                 details=[],
             )
 
-        sms_result = AliyunSMSProvider.send(phone_number=to, title=title, body=body)
+        sms_result = AliyunSMSProvider.send(bundle_id=(payload or {}).get("bundle_id",""), phone_number=to, title=title, body=body)
         message = NotificationMessage.objects.create(
             campaign_id=campaign_id,
             user_id=user.id,
@@ -1782,7 +1823,13 @@ class NotificationCenterService:
         )
         if not snapshot_user_ids and campaign.target_user_ids:
             snapshot_user_ids = list(campaign.target_user_ids)
-        users = list(User.objects.filter(id__in=snapshot_user_ids).order_by("id"))
+        recipients = User.objects.filter(id__in=snapshot_user_ids)
+        target_bundle = campaign.payload.get("bundle_id") if isinstance(campaign.payload, dict) else None
+        if target_bundle:
+            from accounts.services.identity_scope_service import IdentityScopeService
+            from backoffice.scope import users_for_scopes
+            recipients = users_for_scopes(recipients.filter(is_active=True), {IdentityScopeService.resolve(target_bundle)})
+        users = list(recipients.order_by("id"))
         channel_stats = defaultdict(lambda: {"target": 0, "success": 0, "failure": 0})
         success_total = 0
         failure_total = 0
@@ -1799,6 +1846,9 @@ class NotificationCenterService:
                 body=campaign.body,
                 payload=campaign.payload,
             )
+            if target_bundle:
+                payload_rendered["bundle_id"] = target_bundle
+                payload_rendered.pop("apns_topic", None)
             logs = NotificationCenterService.send_to_user_sync(
                 campaign_id=campaign.id,
                 user_id=user.id,
@@ -2041,7 +2091,7 @@ class NotificationCenterService:
         normalized_phone = NotificationCenterService._normalize_phone(phone_number)
         if not normalized_phone:
             return False, "phone_number_missing", ""
-        readiness_error = AliyunSMSProvider.otp_readiness_error()
+        readiness_error = AliyunSMSProvider.otp_readiness_error(bundle_id)
         if readiness_error:
             return False, readiness_error, ""
 
@@ -2092,7 +2142,7 @@ class NotificationCenterService:
                     "status": NotificationIntent.Status.CREATED,
                     "priority": 1,
                     "expires_at": expiry,
-                    "sensitive_context_ciphertext": encrypt_sensitive(json.dumps({"phone_number": normalized_phone, "code": code, "scene": scene_row.key})),
+                    "sensitive_context_ciphertext": encrypt_sensitive(json.dumps({"phone_number": normalized_phone, "code": code, "bundle_id": bundle_id, "scene": scene_row.key})),
                 },
             )
             existing = NotificationMessage.objects.filter(intent=intent, channel=NotificationMessage.Channel.SMS).first()
@@ -2176,7 +2226,10 @@ class NotificationCenterService:
 
         now = timezone.now()
         expiry = expires_at or now + timedelta(minutes=5)
+        if not all(mail_settings(bundle_id).get(key) for key in ("brand", "sender", "support_url")):
+            return False, "email_binding_missing", ""
         email_context = NotificationCenterService._email_otp_context(
+            bundle_id=bundle_id,
             email=address,
             code=code,
             expires_at=expiry,
@@ -2217,7 +2270,7 @@ class NotificationCenterService:
                     "status": NotificationIntent.Status.CREATED,
                     "priority": 1,
                     "expires_at": expiry,
-                    "sensitive_context_ciphertext": encrypt_sensitive(json.dumps({"email": address, "code": code, "scene": scene_row.key})),
+                    "sensitive_context_ciphertext": encrypt_sensitive(json.dumps({"email": address, "code": code, "bundle_id": bundle_id, "scene": scene_row.key})),
                 },
             )
             existing = NotificationMessage.objects.filter(intent=intent, channel=NotificationMessage.Channel.EMAIL).first()
@@ -2289,7 +2342,7 @@ class NotificationCenterService:
                 raise ValueError("otp_sensitive_context_missing")
             context = json.loads(decrypt_sensitive(intent.sensitive_context_ciphertext))
             email_context = NotificationCenterService._email_otp_context(
-                email=context["email"],
+                bundle_id=context.get("bundle_id",""), email=context["email"],
                 code=context["code"],
                 expires_at=intent.expires_at,
                 request_id=message.request_id,
@@ -2322,13 +2375,18 @@ class NotificationCenterService:
             message.status = NotificationMessage.Status.PROCESSING
             message.save(update_fields=["status", "updated_at"])
 
-        ok, reason, provider_message_id, detail = EmailProvider.send_notification(
-            email=email_context["email"],
-            title=email_context["subject"],
-            body=NotificationCenterService._render_email_otp_text(email_context),
-            html_body=NotificationCenterService._render_email_otp_html(email_context),
-            request_id=message.request_id,
-        )
+        # Bindings can change after enqueue. An empty sender would otherwise
+        # cause the SMTP provider to substitute the platform default.
+        if not all(email_context[key] for key in ("sender", "brand_name", "support_url")):
+            ok, reason, provider_message_id, detail = False, "email_binding_missing", "", ""
+        else:
+            ok, reason, provider_message_id, detail = EmailProvider.send_notification(
+                email=email_context["email"], sender=email_context["sender"],
+                title=email_context["subject"],
+                body=NotificationCenterService._render_email_otp_text(email_context),
+                html_body=NotificationCenterService._render_email_otp_html(email_context),
+                request_id=message.request_id,
+            )
         provider_payload = {"otp": True}
         if detail:
             provider_payload["detail"] = detail
@@ -2432,7 +2490,7 @@ class NotificationCenterService:
             message.status = NotificationMessage.Status.PROCESSING
             message.save(update_fields=["status", "updated_at"])
 
-        sms_result = AliyunSMSProvider.send_login_code(phone_number=context["phone_number"], code=context["code"])
+        sms_result = AliyunSMSProvider.send_login_code(bundle_id=context.get("bundle_id",""), phone_number=context["phone_number"], code=context["code"])
         NotificationCenterService._record_message_event(
             message=message,
             channel=NotificationMessage.Channel.SMS,
@@ -2452,7 +2510,7 @@ class NotificationCenterService:
                     **(sms_result.payload or {}),
                     "template_param": {
                         **(((sms_result.payload or {}).get("template_param") or {}) if isinstance((sms_result.payload or {}).get("template_param"), dict) else {}),
-                        "code": context.get("code") or "",
+                        "code": "[redacted]",
                     },
                 },
             ),
@@ -3009,6 +3067,7 @@ class NotificationCenterService:
     @staticmethod
     def send_account_banned_sms(
         *,
+        bundle_id: str = "",
         phone_number: str,
         user_id: int | None = None,
         request_id: str = "",
@@ -3062,7 +3121,7 @@ class NotificationCenterService:
                 "status": NotificationIntent.Status.DISPATCHED,
             },
         )
-        sms_result = AliyunSMSProvider.send_account_banned(phone_number=normalized_phone)
+        sms_result = AliyunSMSProvider.send_account_banned(phone_number=normalized_phone, bundle_id=bundle_id)
         message = NotificationMessage.objects.create(
             campaign_id=None,
             intent=intent,
@@ -3073,7 +3132,7 @@ class NotificationCenterService:
             status=NotificationMessage.Status.SENT if sms_result.accepted else NotificationMessage.Status.FAILED,
             title="账号违规禁登通知",
             body=PUBLIC_BAN_REASON,
-            payload={"template_code": getattr(settings, "ALIYUN_SMS_ACCOUNT_BANNED_TEMPLATE_CODE", "")},
+            payload={"template_code": sms_settings(bundle_id).get("banned","")},
             target_count=1,
             success_count=1 if sms_result.accepted else 0,
             failure_count=0 if (sms_result.accepted or sms_result.unknown) else 1,

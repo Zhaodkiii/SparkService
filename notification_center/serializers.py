@@ -241,7 +241,7 @@ class NotificationMessageSerializer(serializers.ModelSerializer):
         code = (template_param.get("code") or "").strip()
         if not code and isinstance(obj.payload, dict):
             code = str(obj.payload.get("code") or "").strip()
-        return {"code": code} if code else {}
+        return {"code": "******"} if code else {}
 
     def get_user_name(self, obj):
         resolved_user = self._resolved_sms_user(obj)
@@ -288,7 +288,7 @@ class NotificationMessageSerializer(serializers.ModelSerializer):
                     "message": details.get("message") or "",
                     "template_code": details.get("template_code") or "",
                     "template_param_keys": details.get("template_param_keys") or [],
-                    "template_param": details.get("template_param") or {},
+                    "template_param": self._sms_payload(obj),
                     "phone_number": self._resolved_sms_phone(obj),
                     "phone_number_masked": self._resolved_sms_phone(obj),
                     "accepted_at": delivery.accepted_at,
@@ -448,6 +448,35 @@ class NotificationMessageSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         )
+
+
+class AdminNotificationSendSerializer(serializers.Serializer):
+    campaign_name = serializers.CharField(required=False, allow_blank=True, max_length=128, default="")
+    template_id = serializers.IntegerField(required=False, allow_null=True)
+    user_id = serializers.IntegerField(required=False, allow_null=True)
+    user_ids = serializers.ListField(child=serializers.IntegerField(), required=False, allow_empty=True)
+    title = serializers.CharField(required=False, allow_blank=True, max_length=255)
+    body = serializers.CharField(required=False, allow_blank=True)
+    channels = serializers.ListField(
+        child=serializers.ChoiceField(choices=[NotificationMessage.Channel.APNS, NotificationMessage.Channel.EMAIL, NotificationMessage.Channel.SMS]),
+        allow_empty=False,
+    )
+    filters = serializers.JSONField(required=False)
+    payload = serializers.JSONField(required=False)
+    schedule_at = serializers.DateTimeField(required=False, allow_null=True)
+
+    def validate(self, attrs):
+        template_id = attrs.get("template_id")
+        title = (attrs.get("title") or "").strip()
+        body = (attrs.get("body") or "").strip()
+        user_id = attrs.get("user_id")
+        user_ids = attrs.get("user_ids") or []
+        filters = attrs.get("filters") or {}
+        if not template_id and not (title or body):
+            raise serializers.ValidationError("template_id 或 title/body 至少提供一组")
+        if not user_id and not user_ids and not filters:
+            raise serializers.ValidationError("请指定 user_id / user_ids / filters 至少一种目标")
+        return attrs
 
 
 class AdminNotificationUserListQuerySerializer(serializers.Serializer):

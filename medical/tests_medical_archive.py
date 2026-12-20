@@ -177,7 +177,7 @@ class MedicalArchiveAPITests(APITestCase):
         response = self.client.get(url)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertIn("ETag", response)
-        self.assertIn("private, max-age=120", response["Cache-Control"])
+        self.assertIn("private, max-age=86400", response["Cache-Control"])
 
     def test_family_cabinet_summary_etag_hit_returns_304(self):
         MedicineBox.objects.create(

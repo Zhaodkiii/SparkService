@@ -197,10 +197,10 @@ class NotificationCenterServiceTests(TestCase):
         self.assertEqual(message.status, NotificationMessage.Status.DELIVERED)
         self.assertEqual(message.intent.sensitive_context_ciphertext, "")
         delivery = ChannelDelivery.objects.get(message=message, channel=ChannelDelivery.Channel.SMS)
-        self.assertEqual(delivery.details["template_param"]["code"], "123456")
+        self.assertEqual(delivery.details["template_param"]["code"], "[redacted]")
         data = NotificationMessageSerializer(message).data
-        self.assertEqual(data["payload"], {"code": "123456"})
-        self.assertEqual(data["delivery_details"][0]["template_param"]["code"], "123456")
+        self.assertEqual(data["payload"], {"code": "******"})
+        self.assertEqual(data["delivery_details"][0]["template_param"]["code"], "******")
         self.assertEqual(NotificationOutbox.objects.get(aggregate_id=str(message.intent_id)).status, NotificationOutbox.Status.PROCESSED)
 
     @patch("notification_center.services.AliyunSMSProvider.query_send_details")
@@ -548,7 +548,7 @@ class NotificationCenterServiceTests(TestCase):
             timezone.localtime(sent_at, timezone=ZoneInfo("Asia/Shanghai")),
         )
 
-    def test_message_serializer_shows_full_sms_phone_and_code_for_internal_admin(self):
+    def test_message_serializer_hides_sms_code_for_internal_admin(self):
         user = User.objects.create_user(username="notify-e", password="x")
         endpoint = NotificationCenterService._ensure_endpoint(
             user=user,
@@ -572,7 +572,7 @@ class NotificationCenterServiceTests(TestCase):
         self.assertEqual(data["recipient_key"], "+8613800138000")
         self.assertEqual(data["masked_phone"], "+8613800138000")
         self.assertEqual(data["body"], "")
-        self.assertEqual(data["payload"], {"code": "123456"})
+        self.assertEqual(data["payload"], {"code": "******"})
 
     @patch("notification_center.services.AliyunSMSProvider.query_send_details")
     def test_query_sms_send_details_keeps_submit_status_accepted_when_receipt_failed(self, mocked_query):
@@ -636,8 +636,8 @@ class NotificationCenterServiceTests(TestCase):
 
         self.assertEqual(data["submit_status"], "accepted")
         self.assertEqual(data["delivery_status"], "failed")
-        self.assertEqual(data["payload"], {"code": "864201"})
-        self.assertEqual(data["delivery_details"][0]["template_param"]["code"], "864201")
+        self.assertEqual(data["payload"], {"code": "******"})
+        self.assertEqual(data["delivery_details"][0]["template_param"]["code"], "******")
         self.assertNotEqual(data["payload"], {})
         self.assertNotEqual(data["delivery_details"], [])
 

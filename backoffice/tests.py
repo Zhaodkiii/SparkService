@@ -4,7 +4,7 @@ from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
 from unittest.mock import patch
 
-from accounts.models import AccessDenyEntry, AccessDenyHit, SocialIdentity
+from accounts.models import AccessDenyEntry, AccessDenyHit, SocialIdentity, TrustedDevice, AccountDeviceSession
 from backoffice.models import AdminAuditLog, AdminRole, AdminUserRole
 from backoffice.rbac import bootstrap_admin_permissions
 
@@ -872,7 +872,7 @@ class BackofficeBlacklistTests(TestCase):
                 {"accepted": True, "reason": "", "biz_id": "biz-2", "request_id": "req-2", "code": "OK", "status": "accepted", "unknown": False, "payload": {}},
             )()
             response = self.client.post(
-                "/api/admin/v1/users/blacklist/",
+                "/api/admin/v1/users/blacklist/?identity_scope=cn.Zhaodk.Health",
                 {"phone": "13700137000"},
                 format="json",
             )
@@ -899,7 +899,7 @@ class BackofficeBlacklistTests(TestCase):
             bundle_id="cn.Zhaodk.Health",
         )
         response = self.client.post(
-            "/api/admin/v1/users/blacklist/",
+            "/api/admin/v1/users/blacklist/?identity_scope=cn.Zhaodk.Health",
             {"phone": "13800138000"},
             format="json",
         )
@@ -943,7 +943,7 @@ class BackofficeBlacklistTests(TestCase):
             {"accepted": True, "reason": "", "biz_id": "biz-4", "request_id": "req-4", "code": "OK", "status": "accepted", "unknown": False, "payload": {}},
         )()
         self.client.post(
-            "/api/admin/v1/users/blacklist/",
+            "/api/admin/v1/users/blacklist/?identity_scope=cn.Zhaodk.Health",
             {"phone": "13700137001"},
             format="json",
         )
@@ -987,7 +987,7 @@ class BackofficeBlacklistTests(TestCase):
 
     def test_create_blacklist_by_device_id(self):
         response = self.client.post(
-            "/api/admin/v1/users/blacklist/",
+            "/api/admin/v1/users/blacklist/?identity_scope=cn.Zhaodk.Health",
             {"device_id": "admin-manual-device-001", "reason_note": "设备违规"},
             format="json",
         )

@@ -34,6 +34,7 @@ class AIBootstrapConfigViewTests(APITestCase):
         "model_config",
         "report_interpretation",
         "nutrition_intake_extraction",
+        "medical_exam_plan_generation",
     }
     MEDICAL_PLACEHOLDER_SCENARIOS = {
         "medical_structured_extraction",
@@ -59,16 +60,18 @@ class AIBootstrapConfigViewTests(APITestCase):
         self.assertEqual(payload["code"], 0)
         self.assertIn("revision", payload["data"])
         self.assertIn("scenarios", payload["data"])
-        self.assertIn("api_keys", payload["data"])
-        self.assertIn("search_keys", payload["data"])
-        self.assertIn("tool_keys", payload["data"])
-        self.assertIn("all_models", payload["data"])
-        self.assertIn("user_info", payload["data"])
-        self.assertIn("trial", payload["data"])
-        self.assertIn("trial_model_policy", payload["data"])
+        # SparkClient 1.9.4 RemoteAIBootstrapPayload. A non-Pro user gets no credentials.
+        self.assertEqual(payload["data"]["scenarios"], {})
+        self.assertEqual(payload["data"]["trial_status"], "none")
+        self.assertIsInstance(payload["data"]["smallTasks"], list)
+        for private_key in ("api_keys", "search_keys", "tool_keys"):
+            self.assertNotIn(private_key, payload["data"])
 
     def test_bootstrap_scenarios_multi_model_shape(self):
         """Each scenario key must expose default_model + models[] (client multi-model contract)."""
+        now = timezone.now()
+        TrialApplication.objects.create(user=self.user, status=TrialApplication.Status.ACTIVE,
+                                        started_at=now, expires_at=now + timedelta(days=7))
         self.client.force_authenticate(user=self.user)
         response = self.client.get("/api/v1/ai/config/bootstrap/")
         self.assertEqual(response.status_code, 200)
@@ -101,14 +104,15 @@ class AIBootstrapConfigViewTests(APITestCase):
         )
         self.assertEqual(apply_resp.status_code, 200)
         apply_payload = apply_resp.json()["data"]
-        self.assertEqual(apply_payload["status"], TrialApplication.Status.ACTIVE)
-        self.assertEqual(apply_payload["is_active"], True)
+        self.assertEqual(apply_payload["status"], TrialApplication.Status.PENDING)
+        self.assertIs(apply_payload["submitted"], True)
+        self.assertGreater(apply_payload["application_id"], 0)
 
         status_resp = self.client.get("/api/v1/ai/trial/status/")
         self.assertEqual(status_resp.status_code, 200)
         status_payload = status_resp.json()["data"]
-        self.assertEqual(status_payload["status"], TrialApplication.Status.ACTIVE)
-        self.assertEqual(status_payload["is_active"], True)
+        self.assertEqual(status_payload["status"], TrialApplication.Status.PENDING)
+        self.assertEqual(status_payload["is_active"], False)
 
     def test_provider_connection_test_validates_input(self):
         self.client.force_authenticate(user=self.user)

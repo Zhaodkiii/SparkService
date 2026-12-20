@@ -6,6 +6,11 @@
       <a-select-option value="true">启用</a-select-option>
       <a-select-option value="false">禁用</a-select-option>
     </a-select>
+    <a-select v-model:value="query.identity_scope" style="width:150px" @change="onSearch">
+      <a-select-option value="">全部授权应用</a-select-option>
+      <a-select-option v-if="auth.identity_scopes.includes('cn.Zhaodk.Health')" value="cn.Zhaodk.Health">健康账号</a-select-option>
+      <a-select-option v-if="auth.identity_scopes.includes('cn.zhaodk.TravelDiary')" value="cn.zhaodk.TravelDiary">旅行账号</a-select-option>
+    </a-select>
     <a-input
       v-model:value="query.bundle_id"
       placeholder="bundle_id"
@@ -63,7 +68,10 @@
         <a-tag :color="record.is_active ? 'green' : 'red'">{{ record.is_active ? '启用' : '禁用' }}</a-tag>
       </template>
     </a-table-column>
-    <a-table-column title="是否 Pro" key="is_pro" :width="100">
+    <a-table-column title="账号域" data-index="identity_scope" :width="110">
+      <template #default="{ record }">{{ record.identity_scope === 'cn.zhaodk.TravelDiary' ? '旅行' : '健康' }}</template>
+    </a-table-column>
+    <a-table-column title="健康 Pro" key="is_pro" :width="100">
       <template #default="{ record }">
         <a-tag :color="record.is_pro ? 'green' : 'default'">{{ record.is_pro ? 'Pro' : '非 Pro' }}</a-tag>
       </template>
@@ -356,6 +364,7 @@ const query = reactive({
   page_size: 20,
   q: '',
   is_active: '',
+  identity_scope: '',
   bundle_id: '',
   date_joined_after: '',
   date_joined_before: '',
@@ -402,13 +411,13 @@ const actionsColWidth = computed(() =>
 );
 
 const showGrantPro = computed(() => {
-  if (!canGrantPro.value || !detailModal.data) return false;
+  if (!canGrantPro.value || !detailModal.data || detailModal.data.user.identity_scope === 'cn.zhaodk.TravelDiary') return false;
   const status = detailModal.data.pro.status;
   return !detailModal.data.pro.is_pro && status !== 'pending';
 });
 
 const showRecyclePro = computed(() => {
-  return Boolean(canRecyclePro.value && detailModal.data?.pro.is_pro);
+  return Boolean(canRecyclePro.value && detailModal.data?.user.identity_scope !== 'cn.zhaodk.TravelDiary' && detailModal.data?.pro.is_pro);
 });
 
 const { sortQuery, getColumnSortOrder, handleTableChange } = useTableSort({
@@ -511,6 +520,7 @@ function onReset() {
   query.page = 1;
   query.q = '';
   query.is_active = '';
+  query.identity_scope = '';
   query.bundle_id = '';
   query.date_joined_after = '';
   query.date_joined_before = '';

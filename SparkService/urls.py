@@ -26,7 +26,39 @@ def health_check(_request):
     return JsonResponse({"status": "ok", "service": "SparkService 哈哈哈请求成功更新成功啦"})
 
 
+from diary_customizations.processor import Processor as CustomizationProcessor
+from diary_presets.resource_queue import Processor as ResourceProcessor
+from ai_runtime.urls import admin_urlpatterns as ai_runtime_admin_urls
+from file_manager.legacy_upload import legacy_put
+from file_manager.chat_links import chat_download
+
 urlpatterns = [
+    path("SparkClient/chat/<str:ticket>", chat_download, name="legacy-chat-download"),
+    path("SparkClient/<path:key>", legacy_put, name="legacy-oss-put"),
+    path("api/v1/experience/", include("public_experience.app_urls")),
+    path("api/admin/v1/experience/", include("public_experience.admin_urls")),
+    path("api/admin/v1/content-sync/", include("backoffice.content_sync_urls")),
+    path("api/v1/preset-sync/", include("diary_presets.sync_urls")),
+    path("api/v1/font-sync/", include("font_library.sync_urls")),
+    path("api/v1/fonts/", include("font_library.urls")),
+    path("api/public/v1/", include("public_experience.urls")),
+    path("api/v1/billing/", include("billing.urls")),
+    path("api/v1/regions/", include("regions.urls")),
+    path("api/v1/support/", include("support_center.urls")),
+    path("api/admin/v1/support/", include("support_center.admin_urls")),
+    path("api/v1/diary-customizations/", include("diary_customizations.urls")),
+    path("api/admin/v1/diary-customizations/", include("diary_customizations.admin_urls")),
+    path("api/internal/diary-customizations/processor/", CustomizationProcessor.as_view()),
+    path("api/v1/print/", include("print_orders.urls")),
+    path("api/admin/v1/print/", include("print_orders.admin_urls")),
+    path("api/v1/material-sync/", include("material_library.sync_urls")),
+    path("api/v1/materials/", include("material_library.urls")),
+    path("api/v1/diary-presets/", include("diary_presets.urls")),
+    path("api/admin/v1/diary-presets/", include("diary_presets.admin_urls")),
+    path("api/internal/diary-presets/processor/", ResourceProcessor.as_view()),
+    path('api/v1/ai-runtime/', include('ai_runtime.urls')),
+    path('api/admin/v1/ai-runtime/', include(ai_runtime_admin_urls)),
+    path('api/v1/ai-production/', include('ai_production.urls')),
     path('health/', health_check, name='health_check'),
     path('admin/', admin.site.urls),
     path('api/v1/auth/token/', TokenObtainUnifiedView.as_view(), name='token_obtain_pair'),

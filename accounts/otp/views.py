@@ -14,6 +14,7 @@ from accounts.otp.serializers import (
 from accounts.models import LoginAudit
 from accounts.services.login_audit_service import LoginAuditService
 from accounts.services.otp_service import OTPService
+from accounts.services.legacy_email_deactivation import capture_binding
 from common.exceptions import APIError
 
 flow_logger = logging.getLogger("accounts.flow")
@@ -38,6 +39,13 @@ class EmailOTPRequestView(APIView):
         provider_uid = serializer.validated_data.get("provider_uid", "") or ""
         scene = serializer.validated_data.get("scene", "") or "login"
 
+        if scene == "account_deactivation":
+            from accounts.services.identity_scope_service import IdentityScopeService
+
+            if (not request.user.is_authenticated
+                    or request.user.email.casefold() != serializer.validated_data["email"].casefold()
+                    or IdentityScopeService.scope_for_user(request.user) != IdentityScopeService.resolve(bundle_id)):
+                raise APIError("user_context_mismatch", code=40361, status_code=403)
         result = OTPService.request_email_otp(
             email=serializer.validated_data["email"],
             provider_uid=provider_uid,
@@ -46,6 +54,7 @@ class EmailOTPRequestView(APIView):
             ip_address=ip_address,
             request_id=getattr(request, "request_id", "") or "",
             scene=scene,
+            legacy_session_binding=capture_binding(request, serializer.validated_data),
         )
         flow_logger.info(
             "auth.otp.request.success",
@@ -77,7 +86,6 @@ class EmailOTPVerifyView(APIView):
 
         bundle_id = serializer.validated_data.get("bundle_id", "") or ""
         device_id = serializer.validated_data.get("device_id", "") or ""
-        device_secret = serializer.validated_data.get("device_secret", "") or ""
         device_secret = serializer.validated_data.get("device_secret", "") or ""
 
         try:

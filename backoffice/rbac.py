@@ -36,16 +36,22 @@ def has_permission_code(user_id: int, code: str) -> bool:
 
 
 def get_user_menu_tree(user_id: int) -> list[dict]:
-    menu_rows = list(
-        AdminPermission.objects.filter(
-            permission_type=AdminPermission.PermissionType.MENU,
-            is_active=True,
+    from django.contrib.auth import get_user_model
+
+    user = get_user_model().objects.filter(pk=user_id, is_active=True).only("is_superuser").first()
+    if not user:
+        return []
+    menus = AdminPermission.objects.filter(
+        permission_type=AdminPermission.PermissionType.MENU, is_active=True
+    )
+    # Imported Django superusers may not have an AdminUserRole. Reading their
+    # menu catalog should not create a role binding or change API grants.
+    if not user.is_superuser:
+        menus = menus.filter(
             permission_roles__role__role_users__user_id=user_id,
             permission_roles__role__is_active=True,
         )
-        .values("code", "name", "path", "parent_code")
-        .distinct()
-    )
+    menu_rows = menus.order_by("id").values("code", "name", "path", "parent_code").distinct()
 
     grouped = defaultdict(list)
     index = {}
@@ -72,6 +78,8 @@ def bootstrap_admin_permissions() -> None:
     )
 
     defaults = [
+        ("scope:health", "健康账号作用域", "api", "", ""),
+        ("scope:travel", "旅行账号作用域", "api", "", ""),
         ("menu:dashboard", "仪表盘", "menu", "/dashboard", ""),
         ("menu:tasks", "异步任务", "menu", "/tasks", ""),
         ("menu:tasks:dashboard", "异步任务看板", "menu", "/tasks", "menu:tasks"),
@@ -104,6 +112,7 @@ def bootstrap_admin_permissions() -> None:
         ("menu:ai:provider", "Provider 配置", "menu", "/ai-config/providers", "menu:ai"),
         ("menu:ai:trial", "试用期", "menu", "/ai-config/trials", "menu:ai"),
         ("menu:subscriptions", "订阅与权益", "menu", "/subscriptions", ""),
+        ("menu:system:applications", "应用与凭证", "menu", "/system/applications", ""),
         ("menu:rbac", "权限管理", "menu", "/rbac", ""),
         ("menu:audit", "审计日志", "menu", "/audit", ""),
         ("menu:audit:operator", "操作员日志", "menu", "/audit/admin", "menu:audit"),
@@ -192,7 +201,48 @@ def bootstrap_admin_permissions() -> None:
         ("conversation.quick_question.config.disable", "停用快捷问题", "button", "", "menu:conversations:quick_questions"),
         ("conversation.quick_question.generated.read", "查看生成记录", "api", "", "menu:conversations:quick_questions"),
         ("conversation.quick_question.click.read", "查看点击记录", "api", "", "menu:conversations:quick_questions"),
+        ("menu:ai:runtime", "AI 服务配置", "menu", "/ai-config/runtime", "menu:ai"),
+        ("button:ai:runtime:edit", "编辑 AI 配置", "button", "", "menu:ai:runtime"),
+        ("button:ai:runtime:credential", "维护 AI 凭证", "button", "", "menu:ai:runtime"),
+        ("button:ai:runtime:test", "测试 AI 配置", "button", "", "menu:ai:runtime"),
+        ("button:ai:runtime:publish", "发布 AI 配置", "button", "", "menu:ai:runtime"),
+        ("button:ai:runtime:control", "停用 AI 服务", "button", "", "menu:ai:runtime"),
+        ("button:ai:runtime:audit", "查看 AI 配置审计", "button", "", "menu:ai:runtime"),
+        ("diary_presets.sync_template", "整本模板同步生产", "button", "", "menu:content:templates"),
+        ("font_library.sync_fontfamily", "字体同步生产", "button", "", "menu:content:fonts"),
+        ("font_library.view_fontfamily", "查看字体", "button", "", "menu:content:fonts"),
+        ("font_library.change_fontfamily", "编辑字体", "button", "", "menu:content:fonts"),
+        ("font_library.upload_fontfamily", "上传字体", "button", "", "menu:content:fonts"),
+        ("font_library.publish_fontfamily", "发布字体", "button", "", "menu:content:fonts"),
+        ("font_library.takedown_fontfamily", "上下架字体", "button", "", "menu:content:fonts"),
+        ("menu:content", "内容资源", "menu", "/content", ""),
+        # Sidebar entries only. Each view still enforces its own API permissions.
+        ("menu:content:sync", "批量同步到生产", "menu", "/content/sync", "menu:content"),
+        ("menu:customizations", "专属定制", "menu", "/diary-customizations", ""),
+        ("menu:customization-packages", "数字定制套餐", "menu", "/diary-customizations/packages", ""),
+        ("menu:print-orders", "印制订单", "menu", "/print-orders", ""),
+        ("menu:print-payments", "支付管理", "menu", "/print-payments", ""),
+        ("menu:print-coupons", "印制优惠券", "menu", "/print-coupons", ""),
+        ("menu:print-campaigns", "实体书优惠活动", "menu", "/print-campaigns", ""),
+        ("menu:support:tickets", "反馈工单", "menu", "/support/tickets", ""),
+        ("menu:support:content", "帮助内容", "menu", "/support/content", ""),
+        ("menu:support:config", "反馈服务配置", "menu", "/support/config", ""),
+        ("menu:content:templates", "模板管理", "menu", "/content/templates", "menu:content"),
+        ("menu:content:stickers", "贴纸管理", "menu", "/content/stickers", "menu:content"),
+        ("menu:content:backgrounds", "背景管理", "menu", "/content/backgrounds", "menu:content"),
+        ("menu:content:fonts", "字体管理", "menu", "/content/fonts", "menu:content"),
+        ("menu:ai:production", "AI 制作额度", "menu", "/ai-config/production", "menu:ai"),
+        ("button:ai:production:publish", "发布制作策略", "button", "", "menu:ai:production"),
+        ("button:ai:production:reset", "重置用户制作额度", "button", "", "menu:ai:production"),
+        ("button:ai:production:adjust", "纠正模型用量", "button", "", "menu:ai:production"),
+        ("button:ai:production:control", "制作服务维护", "button", "", "menu:ai:production"),
+        ("menu:invitations", "分享邀请与奖励", "menu", "/growth/invitations", ""),
+        ("public_experience.view_invitationcampaign", "查看邀请与奖励", "api", "/api/admin/v1/experience/invitations/", "menu:invitations"),
+        ("public_experience.change_invitationcampaign", "配置邀请活动", "button", "", "menu:invitations"),
+        ("public_experience.add_invitationreward", "发放邀请奖励", "button", "", "menu:invitations"),
+        ("ai_production.change_productionresetcard", "撤销未使用重置卡", "button", "", "menu:invitations"),
     ]
+    defaults += [(f'support_center.{code}', name, 'api', '', '') for code,name in [('view_ticket','查看反馈工单'),('view_all_tickets','查看全部反馈'),('reply_ticket','回复反馈'),('assign_ticket','分派反馈'),('close_ticket','关闭反馈'),('reopen_ticket','重开反馈'),('view_contact','查看反馈联系方式'),('redact_content','隐藏反馈内容'),('edit_help','编辑帮助'),('publish_help','发布帮助'),('manage_config','配置反馈服务')]]
 
     from backoffice.models import AdminPermission, AdminRolePermission
 

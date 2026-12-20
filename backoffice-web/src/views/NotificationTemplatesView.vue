@@ -1,6 +1,6 @@
 <template>
   <a-space style="margin-bottom: 12px">
-    <a-button type="primary" @click="openCreate">新建模板</a-button>
+    <a-button v-if="auth.user?.is_superuser" type="primary" @click="openCreate">新建模板</a-button>
     <a-button @click="load">刷新</a-button>
   </a-space>
 
@@ -20,7 +20,7 @@
         <a-tag :color="record.is_active ? 'green' : 'default'">{{ record.is_active ? '启用' : '停用' }}</a-tag>
       </template>
     </a-table-column>
-    <a-table-column title="操作" key="actions" :width="220">
+    <a-table-column v-if="auth.user?.is_superuser" title="操作" key="actions" :width="220">
       <template #default="{ record }">
         <a-space>
           <a-button size="small" @click="openEdit(record)">编辑</a-button>
@@ -66,6 +66,8 @@
 </template>
 
 <script setup lang="ts">
+import { useAuthStore } from '../stores/auth';
+const auth = useAuthStore();
 import { onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import {

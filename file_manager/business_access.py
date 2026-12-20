@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 
+from .scope import travel_owner
+
+
 def _parse_business_id(business_id) -> int | None:
     if business_id is None:
         return None
@@ -64,6 +67,12 @@ def member_id_for_business(business_type: str, business_id) -> int | None:
 
 
 def user_can_access_business(user, business_type: str, business_id) -> bool:
+    if travel_owner(user):
+        from .models import ManagedFileBusinessRelation
+        return ManagedFileBusinessRelation.objects.filter(
+            user=user, file__user=user, file__is_deleted=False, business_type=business_type,
+            business_id=str(business_id or ""),
+        ).exists()
     from medical.services import member_binding_service as binding_service
 
     member_id = member_id_for_business(business_type, business_id)
@@ -77,6 +86,8 @@ def user_can_access_file(user, file_record) -> bool:
         return False
     if file_record.user_id == user.id:
         return True
+    if travel_owner(user) or travel_owner(file_record.user):
+        return False
     relations = file_record.business_relations.all()
     if hasattr(file_record, "_prefetched_objects_cache") and "business_relations" in getattr(
         file_record, "_prefetched_objects_cache", {}

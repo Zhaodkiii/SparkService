@@ -166,6 +166,18 @@ class RequestLoggingMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
+        if any(part in request.path_info for part in (
+            "/ai-runtime/", "/ai-production/", "/content-sync/", "/preset-sync/", "/font-sync/",
+            "/fonts/", "/billing/", "/regions/", "/material-sync/", "/materials/", "/diary-presets/",
+            "/print/", "/diary-customizations/", "/support/", "/device/register/", "/api/public/",
+            "/SparkClient/", "/ai/chat/sync/", "/api/v1/medical/", "/auth/", "/otp/", "/deactivation/", "/oss/", "/files/", "/accounts/", "/channel-bindings/",
+            "/credential-references/", "/experience/", "/notification-center/",
+        )):
+            # These bodies may contain credentials, contacts, signed URLs or private files.
+            response = self.get_response(request)
+            logger.info("private request method=%s status=%s request_id=%s", request.method,
+                        response.status_code, getattr(request, "request_id", ""))
+            return response
         start = time.perf_counter()
         request_io_logger = self._io_logger_for_path(request.path)
         is_chat_ai_path = request.path.startswith("/api/v1/ai/chat/")

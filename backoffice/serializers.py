@@ -26,7 +26,6 @@ from accounts.models import (
 from app_version.serializers import AppVersionConfigSerializer, VersionCheckLogSerializer
 from backoffice.medical_data_serializers import mask_email, mask_phone
 from backoffice.models import AdminAuditLog, AdminPermission, AdminRole
-from notification_center.models import NotificationCampaign, NotificationMessage, NotificationTemplate
 
 
 User = get_user_model()
@@ -97,6 +96,12 @@ def _resolve_user_trial(user):
 
 
 class AdminUserListSerializer(AdminUserSerializer):
+    identity_scope = serializers.SerializerMethodField()
+
+    def get_identity_scope(self, obj):
+        from accounts.services.identity_scope_service import IdentityScopeService as Identity
+        return Identity.TRAVEL if getattr(obj, "_travel_account", False) else Identity.HEALTH
+
     last_used_at = serializers.SerializerMethodField()
     is_pro = serializers.SerializerMethodField()
     pro_status = serializers.SerializerMethodField()
@@ -106,6 +111,7 @@ class AdminUserListSerializer(AdminUserSerializer):
     class Meta(AdminUserSerializer.Meta):
         fields = AdminUserSerializer.Meta.fields + (
             "last_used_at",
+            "identity_scope",
             "is_pro",
             "pro_status",
             "pro_expires_at",
@@ -175,6 +181,7 @@ class AdminAccessDenyEntrySerializer(serializers.ModelSerializer):
     class Meta:
         model = AccessDenyEntry
         fields = (
+            "identity_scope",
             "id",
             "dimension",
             "dimension_value",
@@ -441,175 +448,6 @@ class AdminDeactivationAuditSerializer(serializers.ModelSerializer):
             "details",
             "created_at",
         )
-
-
-class AdminNotificationSendSerializer(serializers.Serializer):
-    campaign_name = serializers.CharField(required=False, allow_blank=True, max_length=128, default="")
-    template_id = serializers.IntegerField(required=False, allow_null=True)
-    user_id = serializers.IntegerField(required=False, allow_null=True)
-    user_ids = serializers.ListField(child=serializers.IntegerField(), required=False, allow_empty=True)
-    title = serializers.CharField(required=False, allow_blank=True, max_length=255)
-    body = serializers.CharField(required=False, allow_blank=True)
-    channels = serializers.ListField(
-        child=serializers.ChoiceField(choices=[NotificationMessage.Channel.APNS, NotificationMessage.Channel.EMAIL, NotificationMessage.Channel.SMS]),
-        allow_empty=False,
-    )
-    filters = serializers.JSONField(required=False)
-    payload = serializers.JSONField(required=False)
-    schedule_at = serializers.DateTimeField(required=False, allow_null=True)
-
-    def validate(self, attrs):
-        template_id = attrs.get("template_id")
-        title = (attrs.get("title") or "").strip()
-        body = (attrs.get("body") or "").strip()
-        user_id = attrs.get("user_id")
-        user_ids = attrs.get("user_ids") or []
-        filters = attrs.get("filters") or {}
-        if not template_id and not (title or body):
-            raise serializers.ValidationError("template_id 或 title/body 至少提供一组")
-        if not user_id and not user_ids and not filters:
-            raise serializers.ValidationError("请指定 user_id / user_ids / filters 至少一种目标")
-        return attrs
-
-
-from notification_center.serializers import AdminNotificationUserListQuerySerializer as AdminNotificationUserQuerySerializer
-
-
-class AdminNotificationLogQuerySerializer(serializers.Serializer):
-    q = serializers.CharField(required=False, allow_blank=True, default="")
-    page = serializers.IntegerField(required=False, min_value=1, default=1)
-    page_size = serializers.IntegerField(required=False, min_value=1, max_value=100, default=20)
-    status = serializers.ChoiceField(
-        required=False,
-        allow_blank=True,
-        choices=[
-            "",
-            NotificationMessage.Status.QUEUED,
-            NotificationMessage.Status.PROCESSING,
-            NotificationMessage.Status.ACCEPTED,
-            NotificationMessage.Status.DELIVERED,
-            NotificationMessage.Status.SENT,
-            NotificationMessage.Status.FAILED,
-            NotificationMessage.Status.PARTIAL,
-            NotificationMessage.Status.SKIPPED,
-        ],
-        default="",
-    )
-
-
-class AdminNotificationMessageSerializer(serializers.ModelSerializer):
-    user_name = serializers.CharField(source="user.username", read_only=True)
-    campaign_name = serializers.CharField(source="campaign.name", read_only=True)
-    recipient_key = serializers.SerializerMethodField()
-    body = serializers.SerializerMethodField()
-    payload = serializers.SerializerMethodField()
-
-    def get_recipient_key(self, obj):
-        if obj.channel == NotificationMessage.Channel.SMS:
-            return obj.receiver_phone or "***"
-        if obj.channel == NotificationMessage.Channel.EMAIL:
-            return obj.receiver_email or "***"
-        return "***"
-
-    def get_body(self, obj):
-        text = (obj.body or "").strip()
-        if not text:
-            return ""
-        return text[:120] + ("..." if len(text) > 120 else "")
-
-    def get_payload(self, obj):
-        if not isinstance(obj.payload, dict):
-            return {}
-        return {"keys": sorted(obj.payload.keys())}
-
-    class Meta:
-        model = NotificationMessage
-        fields = (
-            "id",
-            "campaign",
-            "campaign_name",
-            "user",
-            "user_name",
-            "recipient_type",
-            "recipient_key",
-            "channel",
-            "status",
-            "title",
-            "body",
-            "payload",
-            "delivery_details",
-            "target_count",
-            "success_count",
-            "failure_count",
-            "receiver_email",
-            "receiver_phone",
-            "apns_topic",
-            "provider_message_id",
-            "error_message",
-            "request_id",
-            "sent_at",
-            "created_at",
-            "updated_at",
-        )
-
-
-class AdminNotificationTemplateSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = NotificationTemplate
-        fields = (
-            "id",
-            "name",
-            "description",
-            "title_template",
-            "body_template",
-            "payload_template",
-            "default_channels",
-            "is_active",
-            "created_at",
-            "updated_at",
-        )
-
-
-class AdminNotificationCampaignSerializer(serializers.ModelSerializer):
-    created_by_name = serializers.CharField(source="created_by.username", read_only=True)
-    template_name = serializers.CharField(source="template.name", read_only=True)
-
-    class Meta:
-        model = NotificationCampaign
-        fields = (
-            "id",
-            "name",
-            "status",
-            "channels",
-            "title",
-            "body",
-            "payload",
-            "filters",
-            "target_user_ids",
-            "target_count",
-            "success_count",
-            "failure_count",
-            "template",
-            "template_name",
-            "created_by",
-            "created_by_name",
-            "task_id",
-            "request_id",
-            "scheduled_at",
-            "started_at",
-            "finished_at",
-            "error_message",
-            "created_at",
-            "updated_at",
-        )
-
-
-class AdminNotificationTemplatePreviewSerializer(serializers.Serializer):
-    template_id = serializers.IntegerField(required=False, allow_null=True)
-    user_id = serializers.IntegerField(required=False, allow_null=True)
-    title = serializers.CharField(required=False, allow_blank=True, max_length=255)
-    body = serializers.CharField(required=False, allow_blank=True)
-    payload = serializers.JSONField(required=False)
 
 
 class AdminAIScenarioSummarySerializer(serializers.Serializer):

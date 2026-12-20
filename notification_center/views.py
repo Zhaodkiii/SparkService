@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import hashlib
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from accounts.services.identity_scope_service import IdentityScopeService as Identity
+from backoffice.scope import HEALTH, TRAVEL, admin_users, scope_for_request, users_for_scopes
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -16,6 +20,7 @@ from common.response import error_response, success_response
 from notification_center.models import ChannelDelivery, NotificationBusinessScene, NotificationCampaign, NotificationIntent, NotificationMessage, NotificationSuppression, NotificationTemplate, ProviderEvent
 from notification_center.serializers import (
     AdminNotificationUserListQuerySerializer,
+    AdminNotificationSendSerializer,
     NotificationBusinessSceneSerializer,
     NotificationCampaignSerializer,
     NotificationIntentSerializer,
@@ -28,13 +33,40 @@ from notification_center.services import NotificationCenterService
 User = get_user_model()
 
 
+def _audience(request, *, action=None):
+    scopes = scope_for_request(request, action)
+    source = request.data if request.method == "POST" else request.query_params
+    bundle = source.get("bundle_id") or ""
+    if not isinstance(bundle, str):
+        raise ValidationError("应用标识无效")
+    bundle = bundle.strip()
+    if action and not bundle:
+        raise ValidationError("必须指定目标应用")
+    if bundle:
+        scope = Identity.resolve(bundle)
+        if scope not in scopes:
+            raise PermissionDenied("无权操作目标应用")
+        scopes = {scope}
+    return users_for_scopes(User.objects.all(), scopes), bundle
+
+
+def _messages(request, action=None):
+    qs = NotificationMessage.objects.all()
+    scopes = scope_for_request(request, action)
+    if len(scopes) != 2:
+        qs = qs.filter(user__in=users_for_scopes(User.objects.all(), scopes))
+    return qs
+
+
 class AdminNotificationUserListView(APIView):
     permission_classes = [AdminOnlyPermission]
 
     def get(self, request):
         serializer = AdminNotificationUserListQuerySerializer(data=request.query_params)
         serializer.is_valid(raise_exception=True)
-        result = NotificationCenterService.list_notification_users(**serializer.validated_data)
+        users, bundle = _audience(request)
+        result = NotificationCenterService.list_notification_users(
+            visible_users=users, bundle_id=bundle, **serializer.validated_data)
         return success_response(result, msg="success", code=0, status_code=status.HTTP_200_OK)
 
 
@@ -43,7 +75,7 @@ class AdminNotificationOverviewView(APIView):
 
     def get(self, request):
         window_days = int(request.query_params.get("window_days") or 7)
-        payload = NotificationCenterService.get_overview(window_days=window_days)
+        payload = NotificationCenterService.get_overview(window_days=window_days, visible_messages=_messages(request))
         return success_response(payload, msg="success", code=0, status_code=status.HTTP_200_OK)
 
 
@@ -100,7 +132,7 @@ class AdminNotificationIntentListView(APIView):
 
     def get(self, request):
         queryset = (
-            NotificationIntent.objects.annotate(
+            NotificationIntent.objects.filter(pk__in=_messages(request).values("intent_id")).annotate(
                 recipient_count=Count("recipient_messages", distinct=True),
                 message_count=Count("messages", distinct=True),
                 delivery_count=Count("messages__channel_deliveries", distinct=True),
@@ -141,14 +173,14 @@ class AdminNotificationIntentDetailView(APIView):
 
     def get(self, request, intent_id: int):
         row = get_object_or_404(
-            NotificationIntent.objects.annotate(
+            NotificationIntent.objects.filter(pk__in=_messages(request).values("intent_id")).annotate(
                 recipient_count=Count("recipient_messages", distinct=True),
                 message_count=Count("messages", distinct=True),
                 delivery_count=Count("messages__channel_deliveries", distinct=True),
             ),
             pk=intent_id,
         )
-        messages = NotificationMessage.objects.select_related("user", "campaign", "intent").filter(intent_id=row.id).order_by("created_at", "id")
+        messages = _messages(request).select_related("user", "campaign", "intent").filter(intent_id=row.id).order_by("created_at", "id")
         data = NotificationIntentSerializer(row).data
         data["messages"] = NotificationMessageSerializer(messages, many=True).data
         return success_response(data, msg="success", code=0, status_code=status.HTTP_200_OK)
@@ -159,19 +191,51 @@ class AdminNotificationSendView(APIView):
     required_permission_code = "button:notification:send"
 
     def post(self, request):
+        users, bundle = _audience(request, action=self.required_permission_code)
+        filters = request.data.get("filters") or {}
+        payload = request.data.get("payload") or {}
+        if not isinstance(filters, dict) or not isinstance(payload, dict):
+            raise ValidationError("筛选或消息内容格式错误")
+        requested = request.data.get("user_ids") or []
+        if not isinstance(requested, list):
+            raise ValidationError("用户列表格式错误")
+        single = request.data.get("user_id")
+        if not single and not requested and not filters:
+            raise ValidationError("必须选择用户或明确受众筛选条件")
+        try:
+            ids = NotificationCenterService.resolve_target_user_ids(user_id=single, user_ids=requested, filters={**filters, "bundle_id": bundle})
+        except (TypeError, ValueError, AttributeError):
+            raise ValidationError("用户或筛选条件无效")
+        target_ids = list(users.filter(id__in=ids, is_active=True).values_list("id", flat=True))
+        if (single or requested) and set(target_ids) != set(ids):
+            raise PermissionDenied("目标用户不可用")
+        if not target_ids:
+            raise ValidationError("无符合条件的用户")
+        payload = {**payload, "bundle_id": bundle}
+        payload.pop("apns_topic", None)
+        payload.pop("_routing", None)
+        serializer = AdminNotificationSendSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        if data.get("template_id"):
+            get_object_or_404(NotificationTemplate, pk=data["template_id"], is_active=True)
+        schedule = data.get("schedule_at")
+        key = (request.headers.get("X-Request-ID") or "").strip()
+        if key:
+            key = hashlib.sha256(f"campaign:{request.user.pk}:{bundle}:{key}".encode()).hexdigest()
         campaign = NotificationCenterService.create_campaign_and_enqueue(
-            campaign_name=request.data.get("campaign_name") or "",
-            channels=request.data.get("channels") or [],
-            title=request.data.get("title") or "",
-            body=request.data.get("body") or "",
-            payload=request.data.get("payload") or {},
-            user_id=request.data.get("user_id"),
-            user_ids=request.data.get("user_ids") or [],
-            filters=request.data.get("filters") or {},
-            template_id=request.data.get("template_id"),
-            schedule_at=request.data.get("schedule_at"),
+            campaign_name=data.get("campaign_name") or "",
+            channels=data.get("channels") or [],
+            title=data.get("title") or "",
+            body=data.get("body") or "",
+            payload=payload,
+            user_id=None,
+            user_ids=target_ids,
+            filters={**filters, "bundle_id": bundle},
+            template_id=data.get("template_id"),
+            schedule_at=schedule,
             created_by_id=getattr(request.user, "id", None),
-            request_id=(request.headers.get("X-Request-ID") or "").strip(),
+            request_id=key,
         )
         payload = NotificationCampaignSerializer(campaign).data
         return success_response(payload, msg="queued", code=0, status_code=status.HTTP_201_CREATED)
@@ -185,7 +249,14 @@ class AdminNotificationTemplateListCreateView(APIView):
         return success_response(payload, msg="success", code=0, status_code=status.HTTP_200_OK)
 
     def post(self, request):
-        serializer = NotificationTemplateSerializer(data=request.data)
+        if not request.user.is_superuser:
+            raise PermissionDenied("共享设置仅平台管理员可更改")
+        # Existing clients send name only. Keep a stable key across edits.
+        from uuid import uuid4
+        values = request.data.copy()
+        if not values.get("key"):
+            values["key"] = "operator." + uuid4().hex
+        serializer = NotificationTemplateSerializer(data=values)
         serializer.is_valid(raise_exception=True)
         row = serializer.save()
         NotificationCenterService.publish_template_snapshot(template=row, created_by_id=getattr(request.user, "id", None))
@@ -196,6 +267,8 @@ class AdminNotificationTemplateDetailView(APIView):
     permission_classes = [AdminOnlyPermission]
 
     def patch(self, request, template_id: int):
+        if not request.user.is_superuser:
+            raise PermissionDenied("共享设置仅平台管理员可更改")
         row = get_object_or_404(NotificationTemplate, pk=template_id)
         serializer = NotificationTemplateSerializer(row, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
@@ -204,6 +277,8 @@ class AdminNotificationTemplateDetailView(APIView):
         return success_response(NotificationTemplateSerializer(row).data, msg="updated", code=0, status_code=status.HTTP_200_OK)
 
     def delete(self, request, template_id: int):
+        if not request.user.is_superuser:
+            raise PermissionDenied("共享设置仅平台管理员可更改")
         row = get_object_or_404(NotificationTemplate, pk=template_id)
         row.is_active = False
         row.save(update_fields=["is_active", "updated_at"])
@@ -217,7 +292,7 @@ class AdminNotificationPreviewView(APIView):
         user = request.user
         user_id = request.data.get("user_id")
         if user_id:
-            user = get_object_or_404(User, pk=user_id)
+            user = get_object_or_404(_audience(request)[0], pk=user_id)
 
         template = None
         template_id = request.data.get("template_id")
@@ -245,6 +320,9 @@ class AdminNotificationCampaignListView(APIView):
 
     def get(self, request):
         queryset = NotificationCampaign.objects.select_related("created_by", "template").order_by("-created_at", "-id")
+        scopes = scope_for_request(request)
+        if len(scopes) == 1:
+            queryset = queryset.filter(payload__bundle_id__in=list(Identity.bundles_for(next(iter(scopes)))))
         q = (request.query_params.get("q") or "").strip()
         if q:
             queryset = queryset.filter(Q(name__icontains=q) | Q(title__icontains=q) | Q(request_id__icontains=q))
@@ -279,7 +357,7 @@ class AdminNotificationRecordListView(APIView):
             NotificationMessage.Channel.IN_APP,
         }:
             return error_response(msg="invalid_channel", code=40001, status_code=status.HTTP_400_BAD_REQUEST)
-        queryset = NotificationMessage.objects.select_related("user", "campaign", "intent").order_by("-created_at", "-id")
+        queryset = _messages(request).select_related("user", "campaign", "intent").order_by("-created_at", "-id")
         if channel != "all":
             queryset = queryset.filter(channel=channel)
         q = (request.query_params.get("q") or "").strip()
@@ -327,7 +405,7 @@ class AdminNotificationLogDetailView(APIView):
     permission_classes = [AdminOnlyPermission]
 
     def get(self, request, log_id: int):
-        row = get_object_or_404(NotificationMessage.objects.select_related("user", "campaign", "intent"), pk=log_id)
+        row = get_object_or_404(_messages(request).select_related("user", "campaign", "intent"), pk=log_id)
         return success_response(NotificationMessageSerializer(row).data, msg="success", code=0, status_code=status.HTTP_200_OK)
 
 
@@ -337,6 +415,7 @@ class AdminSmsSendDetailsQueryView(APIView):
 
     def post(self, request, message_id: int):
         try:
+            get_object_or_404(_messages(request, self.required_permission_code), pk=message_id)
             row = NotificationCenterService.query_sms_send_details_for_message(
                 message_id=message_id,
                 request_id=getattr(request, "request_id", "") or "",
@@ -353,7 +432,7 @@ class AdminNotificationSuppressionListCreateView(APIView):
     permission_classes = [AdminOnlyPermission]
 
     def get(self, request):
-        queryset = NotificationSuppression.objects.select_related("user", "created_by").order_by("-created_at", "-id")
+        queryset = NotificationSuppression.objects.filter(user__in=admin_users(request)).select_related("user", "created_by").order_by("-created_at", "-id")
         q = (request.query_params.get("q") or "").strip()
         if q:
             queryset = queryset.filter(
@@ -389,6 +468,8 @@ class AdminNotificationSuppressionListCreateView(APIView):
         return success_response(payload, msg="success", code=0, status_code=status.HTTP_200_OK)
 
     def post(self, request):
+        if not request.user.is_superuser:
+            raise PermissionDenied("共享设置仅平台管理员可更改")
         serializer = NotificationSuppressionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         row = serializer.save(created_by=request.user if request.user.is_authenticated else None)
@@ -399,6 +480,8 @@ class AdminNotificationSuppressionReleaseView(APIView):
     permission_classes = [AdminOnlyPermission]
 
     def post(self, request, suppression_id: int):
+        if not request.user.is_superuser:
+            raise PermissionDenied("共享设置仅平台管理员可更改")
         row = get_object_or_404(NotificationSuppression, pk=suppression_id)
         row.expires_at = timezone.now()
         row.save(update_fields=["expires_at", "updated_at"])
@@ -411,10 +494,10 @@ class AdminNotificationAnalyticsView(APIView):
     def get(self, request):
         window_days = max(1, min(int(request.query_params.get("window_days") or 7), 90))
         since = timezone.now() - timedelta(days=window_days)
-        messages = NotificationMessage.objects.filter(created_at__gte=since)
-        deliveries = ChannelDelivery.objects.filter(created_at__gte=since)
-        provider_events = ProviderEvent.objects.filter(created_at__gte=since)
-        suppressions = NotificationSuppression.objects.filter(created_at__gte=since)
+        messages = _messages(request).filter(created_at__gte=since)
+        deliveries = ChannelDelivery.objects.filter(created_at__gte=since, message__in=messages)
+        provider_events = ProviderEvent.objects.filter(created_at__gte=since, delivery__in=deliveries)
+        suppressions = NotificationSuppression.objects.filter(created_at__gte=since, user__in=admin_users(request))
 
         def count_rows(queryset, field: str) -> list[dict]:
             return list(queryset.values(field).annotate(count=Count("id")).order_by(field))
@@ -462,7 +545,10 @@ class AdminNotificationChannelSettingsView(APIView):
     permission_classes = [AdminOnlyPermission]
 
     def get(self, request):
+        from notification_center.channels import binding_overview
+        scopes = scope_for_request(request)
         payload = {
+            "bindings": [row for row in binding_overview() if Identity.resolve(row["bundle_id"]) in scopes],
             "channels": [
                 {
                     "channel": "apns",
@@ -512,4 +598,6 @@ class AdminNotificationChannelSettingsView(APIView):
                 },
             ]
         }
+        if not request.user.is_superuser:
+            payload["channels"] = []
         return success_response(payload, msg="success", code=0, status_code=status.HTTP_200_OK)

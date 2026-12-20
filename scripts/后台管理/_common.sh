@@ -7,6 +7,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SPARK_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BACKOFFICE_WEB="$SPARK_ROOT/backoffice-web"
 OPEN_WEB="$SPARK_ROOT/open-web"
+PUBLIC_WEB="$SPARK_ROOT/public-web"
+PUBLIC_WEB_PORT="${PUBLIC_WEB_PORT:-6028}"
 VENV_PYTHON="$SPARK_ROOT/.venv/bin/python"
 PID_DIR="$SCRIPT_DIR/.pids"
 LOG_DIR="$SCRIPT_DIR/logs"
@@ -124,6 +126,8 @@ stop_open_web() {
 }
 
 stop_all() {
+  stop_pid_file "旅行公开站" "$PID_DIR/public-web.pid"
+  stop_pid_file "手帐资源处理" "$SPARK_ROOT/run/preset_processor.pid"
   stop_open_web
   stop_frontend
   stop_backend
@@ -216,6 +220,30 @@ start_open_web() {
   fi
 }
 
+start_travel_components() {
+  if [[ -z "$(port_pids "$PUBLIC_WEB_PORT")" ]]; then
+    (
+      cd "$PUBLIC_WEB"
+      [[ -x node_modules/.bin/vite ]] || npm ci --offline --no-audit --no-fund
+      nohup node node_modules/vite/bin/vite.js --host 127.0.0.1 --port "$PUBLIC_WEB_PORT" --strictPort >>"$LOG_DIR/public-web.log" 2>&1 &
+      echo $! >"$PID_DIR/public-web.pid"
+    )
+  fi
+  if (cd "$SPARK_ROOT" && "$VENV_PYTHON" -c 'from SparkService.settings import DIARY_PRESETS_LOCAL_PROCESSOR_ENABLED as enabled; raise SystemExit(not enabled)'); then
+    mkdir -p "$SPARK_ROOT/run"
+    if ! is_pid_alive "$(read_pid_file "$SPARK_ROOT/run/preset_processor.pid")"; then
+      nohup "$VENV_PYTHON" "$SPARK_ROOT/manage.py" run_preset_processor >>"$LOG_DIR/preset-processor.log" 2>&1 &
+      echo $! >"$SPARK_ROOT/run/preset_processor.pid"
+    fi
+  fi
+  for _ in $(seq 1 40); do
+    [[ -n "$(port_pids "$PUBLIC_WEB_PORT")" ]] && return 0
+    sleep 0.25
+  done
+  echo "旅行公开站启动失败，请检查 $LOG_DIR/public-web.log" >&2
+  return 1
+}
+
 print_status() {
   echo ""
   echo "======== SparkService 本地开发服务 ========"
@@ -233,6 +261,9 @@ print_status() {
     echo "开放前端 : http://localhost:${OPEN_WEB_PORT}/"
   else
     echo "开放前端 : 未运行"
+  fi
+  if [[ -n "$(port_pids "$PUBLIC_WEB_PORT")" ]]; then
+    echo "旅行公开站 : http://127.0.0.1:${PUBLIC_WEB_PORT}/"
   fi
   echo "后端日志 : $BACKEND_LOG"
   echo "管理日志 : $FRONTEND_LOG"

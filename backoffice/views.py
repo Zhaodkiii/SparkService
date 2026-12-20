@@ -58,6 +58,10 @@ from medical.models import MedicalCase, Member
 from backoffice.audit import write_audit_log
 from backoffice.models import AdminAuditLog, AdminPermission, AdminRole, AdminRolePermission, AdminUserRole
 from backoffice.query_params import InvalidAdminDatetimeParam, parse_admin_datetime_param
+from backoffice.scope import (
+    HEALTH, TRAVEL, TRAVEL_LABELS, PlatformPermission, admin_devices, admin_users, allowed_scopes,
+    scope_for_request, users_for_scopes,
+)
 from backoffice.rbac import bootstrap_admin_permissions, get_user_menu_tree, get_user_permission_codes, get_user_role_codes
 from backoffice.sorting import resolve_admin_sort
 from backoffice.serializers import (
@@ -74,13 +78,6 @@ from backoffice.serializers import (
     AdminDeactivationSerializer,
     AdminDeviceRevokeSerializer,
     AdminDeviceSerializer,
-    AdminNotificationCampaignSerializer,
-    AdminNotificationLogQuerySerializer,
-    AdminNotificationMessageSerializer,
-    AdminNotificationSendSerializer,
-    AdminNotificationTemplatePreviewSerializer,
-    AdminNotificationTemplateSerializer,
-    AdminNotificationUserQuerySerializer,
     AdminPermissionSerializer,
     AdminRolePermissionAssignSerializer,
     AdminRoleSerializer,
@@ -98,7 +95,7 @@ from backoffice.serializers import (
     AppVersionConfigSerializer,
     VersionCheckLogSerializer,
 )
-from notification_center.models import NotificationCampaign, NotificationMessage, NotificationTemplate
+from notification_center.models import NotificationMessage
 from notification_center.services import NotificationCenterService
 
 
@@ -657,13 +654,16 @@ def _get_celery_runtime_status() -> dict:
     redis_status = _celery_redis_status()
     broker_url = (getattr(settings, "CELERY_BROKER_URL", None) or "").strip()
     redis_status["local_manageable"] = _redis_locally_manageable(broker_url)
+    from diary_presets.processor_runtime import runtime_status
+    preset = runtime_status()
 
     return {
         "host": socket.gethostname(),
         "worker": {"pid": worker_pid, "running": worker_running},
         "beat": {"pid": beat_pid, "running": beat_running},
-        "overall_running": worker_running and beat_running,
-        "overall_healthy": worker_running and beat_running and ping["healthy"] and redis_status["healthy"] and registered_tasks["all_healthy"],
+        "preset_processor": preset,
+        "overall_running": worker_running and beat_running and (not preset["enabled"] or preset["running"]),
+        "overall_healthy": worker_running and beat_running and ping["healthy"] and redis_status["healthy"] and registered_tasks.get("all_healthy", False) and (not preset["enabled"] or preset["healthy"]),
         "ping": ping,
         "registered_tasks": registered_tasks,
         "redis": redis_status,
@@ -720,9 +720,15 @@ class AdminAuthProfileView(APIView):
         bootstrap_admin_permissions()
         role_codes = get_user_role_codes(request.user.id)
         permission_codes = get_user_permission_codes(request.user.id)
+        # Travel views use both Django model permissions and the existing admin RBAC.
+        permission_codes = sorted(set(permission_codes) | {
+            code for code in request.user.get_all_permissions()
+            if code.partition(".")[0] in TRAVEL_LABELS
+        })
         payload = {
             "user": AdminUserSerializer(request.user).data,
             "roles": role_codes,
+            "identity_scopes": sorted(allowed_scopes(request.user)),
             "permissions": permission_codes,
             "menus": get_user_menu_tree(request.user.id),
         }
@@ -733,27 +739,29 @@ class AdminDashboardOverviewView(APIView):
     permission_classes = [AdminOnlyPermission]
 
     def get(self, request):
+        scopes = scope_for_request(request)
+        users = admin_users(request)
         payload = {
             "users": {
-                "total": User.objects.count(),
-                "active": User.objects.filter(is_active=True).count(),
-                "staff": User.objects.filter(is_staff=True).count(),
+                "total": users.count(),
+                "active": users.filter(is_active=True).count(),
+                "staff": users.filter(is_staff=True).count(),
             },
             "chat": {
-                "threads": ChatThread.objects.filter(is_deleted=False).count(),
-                "messages": ChatMessage.objects.filter(tombstone=False).count(),
+                "threads": ChatThread.objects.filter(is_deleted=False).count() if HEALTH in scopes else 0,
+                "messages": ChatMessage.objects.filter(tombstone=False).count() if HEALTH in scopes else 0,
             },
             "medical": {
-                "members": Member.objects.filter(is_deleted=False).count(),
-                "cases": MedicalCase.objects.filter(is_deleted=False).count(),
+                "members": Member.objects.filter(is_deleted=False).count() if HEALTH in scopes else 0,
+                "cases": MedicalCase.objects.filter(is_deleted=False).count() if HEALTH in scopes else 0,
             },
             "files": {
-                "managed": ManagedFile.objects.filter(is_deleted=False).count(),
-                "public": ManagedFile.objects.filter(is_deleted=False, is_public=True).count(),
+                "managed": ManagedFile.objects.filter(user__in=users, is_deleted=False).count(),
+                "public": ManagedFile.objects.filter(user__in=users, is_deleted=False, is_public=True).count(),
             },
             "deactivation": {
-                "requested": AccountDeactivation.objects.filter(state=AccountDeactivation.DeactivationState.REQUESTED).count(),
-                "failed": AccountDeactivation.objects.filter(state=AccountDeactivation.DeactivationState.FAILED).count(),
+                "requested": AccountDeactivation.objects.filter(user__in=users, state=AccountDeactivation.DeactivationState.REQUESTED).count(),
+                "failed": AccountDeactivation.objects.filter(user__in=users, state=AccountDeactivation.DeactivationState.FAILED).count(),
             },
         }
         return success_response(payload, msg="success", code=0, status_code=status.HTTP_200_OK)
@@ -776,7 +784,8 @@ class AdminUserListView(APIView):
                 data={"field": exc.field},
             )
 
-        queryset = User.objects.select_related("trial_application").annotate(
+        queryset = admin_users(request).select_related("trial_application").annotate(
+            _travel_account=Exists(SocialIdentity.objects.filter(user_id=OuterRef("pk"), bundle_id=TRAVEL)),
             _max_device_seen=Max("trusted_devices__last_seen"),
             _max_session_refresh=Max("device_sessions__last_refreshed_at"),
         ).prefetch_related(
@@ -868,7 +877,7 @@ class AdminUserStatusView(APIView):
     required_permission_code = "button:user:status:update"
 
     def post(self, request, user_id: int):
-        target = get_object_or_404(User, pk=user_id)
+        target = get_object_or_404(admin_users(request, self.required_permission_code), pk=user_id)
         serializer = AdminUserStatusSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
@@ -899,7 +908,7 @@ class AdminUserDetailView(APIView):
     permission_classes = [AdminOnlyPermission]
 
     def get(self, request, user_id: int):
-        user = get_object_or_404(User.objects.select_related("trial_application"), pk=user_id)
+        user = get_object_or_404(admin_users(request).select_related("trial_application"), pk=user_id)
         trusted_devices = TrustedDevice.objects.filter(user=user).order_by("-last_seen", "-id")
         device_sessions = (
             AccountDeviceSession.objects.filter(user=user)
@@ -907,9 +916,14 @@ class AdminUserDetailView(APIView):
             .order_by("-updated_at", "-id")
         )
         auth_identities = SocialIdentity.objects.filter(user=user).order_by("provider", "-updated_at", "-id")
-        pro = TrialService.build_pro_summary(user=user)
-        pro["is_pro"] = ProEntitlementResolver.is_pro_user(user=user)
+        is_travel = auth_identities.filter(bundle_id=TRAVEL).exists()
+        if is_travel:
+            pro = {"is_pro": False, "status": "none", "expires_at": None, "trial_id": None}
+        else:
+            pro = TrialService.build_pro_summary(user=user)
+            pro["is_pro"] = ProEntitlementResolver.is_pro_user(user=user)
         user_data = AdminUserSerializer(user).data
+        user_data["identity_scope"] = TRAVEL if is_travel else HEALTH
         user_data["is_pro"] = pro["is_pro"]
         user_data["pro_status"] = pro["status"]
         user_data["pro_expires_at"] = pro["expires_at"]
@@ -970,7 +984,8 @@ class AdminUserProGrantView(APIView):
 
     @transaction.atomic
     def post(self, request, user_id: int):
-        target = get_object_or_404(User, pk=user_id)
+        scope = scope_for_request(request, self.required_permission_code) & {HEALTH}
+        target = get_object_or_404(users_for_scopes(User.objects.all(), scope), pk=user_id)
         serializer = AdminUserProGrantSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         note = serializer.validated_data.get("note", "")
@@ -1028,7 +1043,8 @@ class AdminUserProRecycleView(APIView):
 
     @transaction.atomic
     def post(self, request, user_id: int):
-        target = get_object_or_404(User, pk=user_id)
+        scope = scope_for_request(request, self.required_permission_code) & {HEALTH}
+        target = get_object_or_404(users_for_scopes(User.objects.all(), scope), pk=user_id)
         serializer = AdminUserProRecycleSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         note = serializer.validated_data.get("note", "")
@@ -1078,7 +1094,7 @@ class AdminDeviceListView(APIView):
     permission_classes = [AdminOnlyPermission]
 
     def get(self, request):
-        queryset = TrustedDevice.objects.select_related("user").all().order_by("-last_seen", "-id")
+        queryset = admin_devices(request).select_related("user").order_by("-last_seen", "-id")
         query = (request.query_params.get("q") or "").strip()
         if query:
             queryset = queryset.filter(
@@ -1118,7 +1134,7 @@ class AdminDeviceRevokeView(APIView):
     required_permission_code = "button:user:device:revoke"
 
     def post(self, request, device_id: int):
-        target = get_object_or_404(TrustedDevice.objects.select_related("user"), pk=device_id)
+        target = get_object_or_404(admin_devices(request, self.required_permission_code).select_related("user"), pk=device_id)
         serializer = AdminDeviceRevokeSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         target.is_revoked = serializer.validated_data["is_revoked"]
@@ -1139,7 +1155,7 @@ class AdminDeactivationListView(APIView):
     permission_classes = [AdminOnlyPermission]
 
     def get(self, request):
-        queryset = AccountDeactivation.objects.select_related("user").all().order_by("-requested_at", "-id")
+        queryset = AccountDeactivation.objects.select_related("user").filter(user__in=admin_users(request)).order_by("-requested_at", "-id")
         query = (request.query_params.get("q") or "").strip()
         if query:
             queryset = queryset.filter(
@@ -1170,7 +1186,7 @@ class AdminDeactivationAuditListView(APIView):
     permission_classes = [AdminOnlyPermission]
 
     def get(self, request, deactivation_id: int):
-        row = get_object_or_404(AccountDeactivation, pk=deactivation_id)
+        row = get_object_or_404(AccountDeactivation, user__in=admin_users(request), pk=deactivation_id)
         audits = AccountDeactivationAudit.objects.filter(deactivation=row).order_by("-created_at", "-id")
         payload = AdminDeactivationAuditSerializer(audits, many=True).data
         return success_response(payload, msg="success", code=0, status_code=status.HTTP_200_OK)
@@ -1182,7 +1198,7 @@ class AdminDeactivationCancelView(APIView):
 
     @transaction.atomic
     def post(self, request, deactivation_id: int):
-        row = get_object_or_404(AccountDeactivation.objects.select_for_update(), pk=deactivation_id)
+        row = get_object_or_404(AccountDeactivation.objects.select_for_update(), user__in=admin_users(request, self.required_permission_code), pk=deactivation_id)
         if row.state in {
             AccountDeactivation.DeactivationState.COMPLETED,
             AccountDeactivation.DeactivationState.CANCELLED,
@@ -1220,7 +1236,7 @@ class AdminDeactivationRetryView(APIView):
 
     @transaction.atomic
     def post(self, request, deactivation_id: int):
-        row = get_object_or_404(AccountDeactivation.objects.select_for_update(), pk=deactivation_id)
+        row = get_object_or_404(AccountDeactivation.objects.select_for_update(), user__in=admin_users(request, self.required_permission_code), pk=deactivation_id)
         if row.state == AccountDeactivation.DeactivationState.CANCELLED:
             return error_response(msg="cannot_retry_cancelled", code=40001, status_code=status.HTTP_400_BAD_REQUEST)
         if row.state == AccountDeactivation.DeactivationState.COMPLETED:
@@ -1246,226 +1262,6 @@ class AdminDeactivationRetryView(APIView):
             response_payload=payload,
         )
         return success_response(payload, msg="queued", code=0, status_code=status.HTTP_202_ACCEPTED)
-
-
-class AdminNotificationUserListView(APIView):
-    permission_classes = [AdminOnlyPermission]
-
-    def get(self, request):
-        query = AdminNotificationUserQuerySerializer(data=request.query_params)
-        query.is_valid(raise_exception=True)
-        result = NotificationCenterService.list_notification_users(**query.validated_data)
-        return success_response(result, msg="success", code=0, status_code=status.HTTP_200_OK)
-
-
-class AdminNotificationSendView(APIView):
-    permission_classes = [AdminCodePermission]
-    required_permission_code = "button:notification:send"
-
-    def post(self, request):
-        serializer = AdminNotificationSendSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        data = serializer.validated_data
-        campaign = NotificationCenterService.create_campaign_and_enqueue(
-            campaign_name=data.get("campaign_name") or "",
-            channels=data["channels"],
-            title=data.get("title") or "",
-            body=data.get("body") or "",
-            payload=data.get("payload") or {},
-            user_id=data.get("user_id"),
-            user_ids=data.get("user_ids") or [],
-            filters=data.get("filters") or {},
-            template_id=data.get("template_id"),
-            schedule_at=data.get("schedule_at"),
-            created_by_id=getattr(request.user, "id", None),
-            request_id=(request.headers.get("X-Request-ID") or "").strip(),
-        )
-        payload = AdminNotificationCampaignSerializer(campaign).data
-        write_audit_log(
-            request,
-            action="admin.notification.campaign.create",
-            resource_type="notification_campaign",
-            resource_id=str(payload["id"]),
-            status_code=201,
-            response_payload=payload,
-        )
-        return success_response(payload, msg="queued", code=0, status_code=status.HTTP_201_CREATED)
-
-
-class AdminNotificationLogListView(APIView):
-    permission_classes = [AdminOnlyPermission]
-
-    def get(self, request, channel: str):
-        if channel not in {NotificationMessage.Channel.APNS, NotificationMessage.Channel.EMAIL, NotificationMessage.Channel.SMS}:
-            return error_response(msg="invalid_channel", code=40001, status_code=status.HTTP_400_BAD_REQUEST)
-
-        query_serializer = AdminNotificationLogQuerySerializer(data=request.query_params)
-        query_serializer.is_valid(raise_exception=True)
-        query = query_serializer.validated_data
-
-        queryset = NotificationMessage.objects.select_related("user").filter(channel=channel).order_by("-created_at", "-id")
-        search_q = (query.get("q") or "").strip()
-        if search_q:
-            lookup = (
-                Q(user__username__icontains=search_q)
-                | Q(user__email__icontains=search_q)
-                | Q(title__icontains=search_q)
-                | Q(receiver_phone__icontains=search_q)
-                | Q(receiver_email__icontains=search_q)
-                | Q(provider_message_id__icontains=search_q)
-            )
-            if "@" in search_q:
-                lookup |= Q(channel_deliveries__endpoint_hmac=NotificationCenterService._email_hmac(search_q))
-            elif any(ch.isdigit() for ch in search_q):
-                normalized_phone = NotificationCenterService._normalize_phone(search_q)
-                if normalized_phone:
-                    lookup |= Q(channel_deliveries__endpoint_hmac=NotificationCenterService._phone_hmac(normalized_phone))
-            queryset = queryset.filter(lookup).distinct()
-        if query.get("status"):
-            queryset = queryset.filter(status=query["status"])
-
-        page = query["page"]
-        page_size = query["page_size"]
-        paginator = Paginator(queryset, page_size)
-        page_obj = paginator.get_page(page)
-        rows = AdminNotificationMessageSerializer(page_obj.object_list, many=True).data
-        payload = {
-            "items": rows,
-            "pagination": {
-                "page": page_obj.number,
-                "page_size": page_size,
-                "total": paginator.count,
-                "total_pages": paginator.num_pages,
-            },
-        }
-        return success_response(payload, msg="success", code=0, status_code=status.HTTP_200_OK)
-
-
-class AdminNotificationLogDetailView(APIView):
-    permission_classes = [AdminOnlyPermission]
-
-    def get(self, request, log_id: int):
-        row = get_object_or_404(NotificationMessage.objects.select_related("user"), pk=log_id)
-        payload = AdminNotificationMessageSerializer(row).data
-        return success_response(payload, msg="success", code=0, status_code=status.HTTP_200_OK)
-
-
-class AdminNotificationTemplateListCreateView(APIView):
-    permission_classes = [AdminOnlyPermission]
-
-    def get(self, request):
-        rows = NotificationCenterService.list_templates()
-        payload = AdminNotificationTemplateSerializer(rows, many=True).data
-        return success_response(payload, msg="success", code=0, status_code=status.HTTP_200_OK)
-
-    def post(self, request):
-        serializer = AdminNotificationTemplateSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        row = serializer.save()
-        payload = AdminNotificationTemplateSerializer(row).data
-        write_audit_log(
-            request,
-            action="admin.notification.template.create",
-            resource_type="notification_template",
-            resource_id=str(row.id),
-            status_code=201,
-            response_payload=payload,
-        )
-        return success_response(payload, msg="created", code=0, status_code=status.HTTP_201_CREATED)
-
-
-class AdminNotificationTemplateDetailView(APIView):
-    permission_classes = [AdminOnlyPermission]
-
-    def patch(self, request, template_id: int):
-        row = get_object_or_404(NotificationTemplate, pk=template_id)
-        serializer = AdminNotificationTemplateSerializer(row, data=request.data, partial=True)
-        serializer.is_valid(raise_exception=True)
-        serializer.save()
-        payload = AdminNotificationTemplateSerializer(row).data
-        write_audit_log(
-            request,
-            action="admin.notification.template.update",
-            resource_type="notification_template",
-            resource_id=str(row.id),
-            status_code=200,
-            response_payload=payload,
-        )
-        return success_response(payload, msg="updated", code=0, status_code=status.HTTP_200_OK)
-
-    def delete(self, request, template_id: int):
-        row = get_object_or_404(NotificationTemplate, pk=template_id)
-        row.delete()
-        write_audit_log(
-            request,
-            action="admin.notification.template.delete",
-            resource_type="notification_template",
-            resource_id=str(template_id),
-            status_code=200,
-            response_payload={},
-        )
-        return success_response({}, msg="deleted", code=0, status_code=status.HTTP_200_OK)
-
-
-class AdminNotificationPreviewView(APIView):
-    permission_classes = [AdminOnlyPermission]
-
-    def post(self, request):
-        serializer = AdminNotificationTemplatePreviewSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        data = serializer.validated_data
-
-        user = request.user
-        user_id = data.get("user_id")
-        if user_id:
-            user = get_object_or_404(User, pk=user_id)
-
-        template = None
-        if data.get("template_id"):
-            template = get_object_or_404(NotificationTemplate, pk=data["template_id"])
-
-        title, body, payload = NotificationCenterService.build_message_content(
-            user=user,
-            template=template,
-            title=data.get("title") or "",
-            body=data.get("body") or "",
-            payload=data.get("payload") or {},
-        )
-        result = {
-            "title": title,
-            "body": body,
-            "payload": payload,
-            "context": NotificationCenterService.build_context_for_user(user),
-        }
-        return success_response(result, msg="success", code=0, status_code=status.HTTP_200_OK)
-
-
-class AdminNotificationCampaignListView(APIView):
-    permission_classes = [AdminOnlyPermission]
-
-    def get(self, request):
-        queryset = NotificationCampaign.objects.select_related("created_by", "template").order_by("-created_at", "-id")
-        q = (request.query_params.get("q") or "").strip()
-        if q:
-            queryset = queryset.filter(Q(name__icontains=q) | Q(title__icontains=q))
-        status_filter = (request.query_params.get("status") or "").strip()
-        if status_filter:
-            queryset = queryset.filter(status=status_filter)
-
-        page = int(request.query_params.get("page", "1"))
-        page_size = min(int(request.query_params.get("page_size", "20")), 100)
-        paginator = Paginator(queryset, page_size)
-        page_obj = paginator.get_page(page)
-        payload = {
-            "items": AdminNotificationCampaignSerializer(page_obj.object_list, many=True).data,
-            "pagination": {
-                "page": page_obj.number,
-                "page_size": page_size,
-                "total": paginator.count,
-                "total_pages": paginator.num_pages,
-            },
-        }
-        return success_response(payload, msg="success", code=0, status_code=status.HTTP_200_OK)
 
 
 class AdminAppVersionConfigListCreateView(APIView):
@@ -2151,7 +1947,8 @@ class AdminAITrialActionView(APIView):
 
 
 class AdminAsyncTaskDashboardView(APIView):
-    permission_classes = [AdminOnlyPermission]
+    permission_classes = [PlatformPermission]
+    required_permission_code = "menu:tasks:dashboard"
 
     def get(self, request):
         window_hours = int(request.query_params.get("window_hours", "24") or "24")
@@ -2248,7 +2045,8 @@ class AdminAsyncTaskDashboardView(APIView):
 
 
 class AdminAsyncTaskManagerStatusView(APIView):
-    permission_classes = [AdminOnlyPermission]
+    permission_classes = [PlatformPermission]
+    required_permission_code = "menu:tasks:manager"
 
     def get(self, request):
         payload = _get_celery_runtime_status()
@@ -2256,7 +2054,7 @@ class AdminAsyncTaskManagerStatusView(APIView):
 
 
 class AdminAsyncTaskManagerControlView(APIView):
-    permission_classes = [AdminCodePermission]
+    permission_classes = [PlatformPermission]
     required_permission_code = "button:tasks:manager:control"
 
     def post(self, request, action: str):
@@ -2337,8 +2135,12 @@ class AdminAsyncTaskManagerControlView(APIView):
         return success_response(payload, msg="success", code=0, status_code=status.HTTP_200_OK)
 
 
+class RoleAdministrationPermission(PlatformPermission):
+    required_permission_code = "button:rbac:role:assign"
+
+
 class AdminRoleListCreateView(APIView):
-    permission_classes = [AdminOnlyPermission]
+    permission_classes = [RoleAdministrationPermission]
 
     def get(self, request):
         rows = AdminRole.objects.all().order_by("name", "id")
@@ -2355,7 +2157,7 @@ class AdminRoleListCreateView(APIView):
 
 
 class AdminRoleDetailView(APIView):
-    permission_classes = [AdminOnlyPermission]
+    permission_classes = [RoleAdministrationPermission]
 
     def patch(self, request, role_id: int):
         row = get_object_or_404(AdminRole, pk=role_id)
@@ -2368,7 +2170,7 @@ class AdminRoleDetailView(APIView):
 
 
 class AdminPermissionListCreateView(APIView):
-    permission_classes = [AdminOnlyPermission]
+    permission_classes = [RoleAdministrationPermission]
 
     def get(self, request):
         rows = AdminPermission.objects.all().order_by("permission_type", "code", "id")
@@ -2391,7 +2193,7 @@ class AdminPermissionListCreateView(APIView):
 
 
 class AdminRolePermissionAssignView(APIView):
-    permission_classes = [AdminOnlyPermission]
+    permission_classes = [RoleAdministrationPermission]
 
     def get(self, request, role_id: int):
         role = get_object_or_404(AdminRole, pk=role_id)
@@ -2430,7 +2232,7 @@ class AdminRolePermissionAssignView(APIView):
 
 
 class AdminUserRoleAssignView(APIView):
-    permission_classes = [AdminCodePermission]
+    permission_classes = [RoleAdministrationPermission]
     required_permission_code = "button:rbac:role:assign"
 
     @transaction.atomic
@@ -2463,7 +2265,8 @@ class AdminUserRoleAssignView(APIView):
 
 
 class AdminAuditLogListView(APIView):
-    permission_classes = [AdminOnlyPermission]
+    permission_classes = [PlatformPermission]
+    required_permission_code = "audit:operator:list"
 
     def get(self, request):
         queryset = AdminAuditLog.objects.select_related("user").all().order_by("-created_at", "-id")

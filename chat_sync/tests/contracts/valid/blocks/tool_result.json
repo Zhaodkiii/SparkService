@@ -10,7 +10,7 @@
   "node_role": "toolPresentation",
   "anchor": null,
   "payload": {
-    "searchSummary": {
+    "search_summary": {
       "_0": {
         "id": "00000000-0000-0000-0000-000000000113",
         "provider_name": "读取健康档案",

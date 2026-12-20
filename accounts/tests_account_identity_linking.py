@@ -56,7 +56,7 @@ class AccountIdentityLinkingTests(TestCase):
 
     def _create_email_otp(self, *, email: str, code: str = "989898") -> EmailOTP:
         return EmailOTP.objects.create(
-            otp_id=f"email-otp-{email}",
+            otp_id=f"email-otp-{email}", scene="identity_bind",
             email=email,
             code_hash=OTPService._hash_code(code),
             expires_at=timezone.now() + timedelta(minutes=5),
@@ -66,7 +66,7 @@ class AccountIdentityLinkingTests(TestCase):
 
     def _create_phone_otp(self, *, phone: str, code: str = "989898") -> PhoneOTP:
         return PhoneOTP.objects.create(
-            otp_id=f"phone-otp-{phone}",
+            otp_id=f"phone-otp-{phone}", scene="identity_change",
             phone_number=phone,
             code_hash=OTPService._hash_code(code),
             expires_at=timezone.now() + timedelta(minutes=5),

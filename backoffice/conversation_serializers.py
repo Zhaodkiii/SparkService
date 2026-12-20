@@ -430,7 +430,9 @@ def serialize_block(
     thread_id=None,
     detail_mode: str = "list",
 ) -> dict[str, Any]:
-    payload = _block_to_payload(block)
+    # Older archived envelopes may be invalid on the current mobile wire.
+    # Preserve them in the superuser audit viewer without changing mobile sync.
+    payload = _block_to_payload(block) or (block.payload if isinstance(block.payload, dict) else {})
     kind = block.kind or payload.get("kind") or "unknown"
     resolved_kind, resolved_payload = _resolve_block_presentation(kind, payload)
     detail_fields = _block_detail_fields(

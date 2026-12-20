@@ -8,6 +8,8 @@ from common.response import success_response
 from accounts.deactivation.serializers import AccountDeactivationCancelSerializer, AccountDeactivationRequestSerializer
 from accounts.models import AccountDeactivation
 from accounts.services.deactivation_service import DeactivationService
+from accounts.services.device_session_service import DeviceSessionService
+from accounts.services.otp_service import challenge_transaction
 from accounts.deactivation.tasks import process_deactivation_task
 
 flow_logger = logging.getLogger("accounts.flow")
@@ -59,26 +61,9 @@ class AccountDeactivationView(APIView):
         )
         serializer = AccountDeactivationRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        verification = serializer.validated_data.get("verification")
-        if verification:
-            DeactivationService.verify_deactivation_proof(
-                user=request.user,
-                verification=verification,
-                request_id=request_id,
-            )
         immediate_deactivation = serializer.validated_data.get("immediate_deactivation", True)
         countdown_hours = serializer.validated_data.get("countdown_hours", 0)
-
-        result = DeactivationService.request_deactivation(
-            user=request.user,
-            request_id=request_id,
-            reason=serializer.validated_data.get("reason", ""),
-            immediate_deactivation=immediate_deactivation,
-            countdown_hours=countdown_hours,
-            data_retention_days=serializer.validated_data.get("data_retention_days", 30),
-            anonymize_personal_data=serializer.validated_data.get("anonymize_personal_data", True),
-            delete_related_data=serializer.validated_data.get("delete_related_data", True),
-        )
+        result = self._verify_and_schedule(request, serializer.validated_data, request_id)
 
         if not result.get("reused", False):
             deactivation_id = result["deactivation_id"]
@@ -108,6 +93,26 @@ class AccountDeactivationView(APIView):
             msg="deactivation_requested",
             code=0,
             status_code=status.HTTP_202_ACCEPTED,
+        )
+
+    @staticmethod
+    @challenge_transaction
+    def _verify_and_schedule(request, data, request_id):
+        # Hold the OTP and (for old clients) session lock through scheduling.
+        # Persist bad-code attempts, roll back a consumed proof if scheduling fails.
+        claims = DeviceSessionService._claims_from_validated_token(request.auth)
+        DeactivationService.verify_deactivation_proof(
+            user=request.user, verification=data.get("verification"), request_id=request_id,
+            bundle_id=claims.get("bundle_id", ""), device_id=claims.get("device_id", ""),
+            legacy_claims=claims if (
+                "X-Bundle-ID" not in request.headers and "bundle_id" not in request.data
+                and "bundle_id" not in request.query_params
+            ) else None,
+        )
+        return DeactivationService.request_deactivation(
+            user=request.user, request_id=request_id, reason=data.get("reason", ""),
+            immediate_deactivation=data["immediate_deactivation"], countdown_hours=data["countdown_hours"],
+            # Retention and mandatory cleanup are determined by server policy.
         )
 
     def delete(self, request):

@@ -182,12 +182,13 @@ class DeviceLoginService:
         else:
             user = _create_device_user_guarded()
             try:
-                SocialIdentity.objects.create(
-                    user=user,
-                    bundle_id=identity_scope,
-                    provider=SocialIdentity.Provider.DEVICE,
-                    provider_uid=normalized_device_id,
-                )
+                with transaction.atomic():
+                    SocialIdentity.objects.create(
+                        user=user,
+                        bundle_id=identity_scope,
+                        provider=SocialIdentity.Provider.DEVICE,
+                        provider_uid=normalized_device_id,
+                    )
                 created_user = True
                 account_resolution = "device_account_created"
             except IntegrityError:

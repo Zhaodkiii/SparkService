@@ -1,6 +1,11 @@
 <template>
   <a-card :bordered="false" style="margin-bottom: 12px">
     <a-space wrap>
+      <a-select v-model:value="query.bundle_id" style="width: 210px" @change="query.page = 1; rows = []; load()">
+        <a-select-option v-if="auth.identity_scopes.includes('cn.Zhaodk.Health')" value="cn.Zhaodk.Health">健康</a-select-option>
+        <a-select-option v-if="auth.identity_scopes.includes('cn.Zhaodk.Health')" value="cn.Zhaodk.MedicineBox">药盒</a-select-option>
+        <a-select-option v-if="auth.identity_scopes.includes('cn.zhaodk.TravelDiary')" value="cn.zhaodk.TravelDiary">旅行手账</a-select-option>
+      </a-select>
       <a-input-search v-model:value="query.q" placeholder="用户ID/用户名/邮箱" enter-button @search="load" style="width: 280px" />
       <a-select v-model:value="query.only_enabled" style="width: 130px" @change="load">
         <a-select-option :value="true">仅开通通知</a-select-option>
@@ -105,9 +110,7 @@
 
       <a-row :gutter="12">
         <a-col :span="12">
-          <a-form-item label="APNs Topic（可选）">
-            <a-input v-model:value="form.apns_topic" placeholder="留空用默认配置" />
-          </a-form-item>
+          <a-form-item label="目标应用">{{ query.bundle_id }}</a-form-item>
         </a-col>
         <a-col :span="12" v-if="mode === 'batch'">
           <a-form-item label="目标筛选">
@@ -168,6 +171,7 @@ const templates = ref<NotificationTemplate[]>([]);
 const pagination = reactive<Pagination>({ page: 1, page_size: 20, total: 0, total_pages: 0 });
 
 const query = reactive({
+  bundle_id: auth.identity_scopes[0] || "",
   page: 1,
   page_size: 20,
   q: '',
@@ -198,7 +202,6 @@ const form = reactive({
   title: '',
   body: '',
   channels: ['apns'] as Array<'apns' | 'email' | 'sms'>,
-  apns_topic: '',
   extra_payload_json: '',
 });
 
@@ -236,7 +239,6 @@ function resetForm() {
   form.title = '';
   form.body = '';
   form.channels = ['apns'];
-  form.apns_topic = '';
   form.extra_payload_json = '';
   scheduleAt.value = null;
   previewText.value = '';
@@ -276,9 +278,7 @@ function parsePayload() {
   if (form.extra_payload_json.trim()) {
     payload = JSON.parse(form.extra_payload_json);
   }
-  if (form.apns_topic.trim()) {
-    payload.apns_topic = form.apns_topic.trim();
-  }
+  delete payload.apns_topic;
   return payload;
 }
 
@@ -286,6 +286,7 @@ async function doPreview() {
   try {
     const payload = parsePayload();
     const data = await previewNotification({
+      bundle_id: query.bundle_id,
       template_id: form.template_id ?? null,
       user_id: selectedUser.value?.id ?? null,
       title: form.title,
@@ -319,6 +320,7 @@ async function submitSend() {
   try {
     sending.value = true;
     const campaign = await createNotificationCampaign({
+      bundle_id: query.bundle_id,
       campaign_name: form.campaign_name.trim() || undefined,
       template_id: form.template_id ?? null,
       user_id: mode.value === 'single' ? selectedUser.value?.id ?? null : null,

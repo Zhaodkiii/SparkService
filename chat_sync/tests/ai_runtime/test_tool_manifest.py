@@ -83,6 +83,8 @@ def test_provider_schemas_strip_spark_metadata():
     assert "required_permissions" not in dumped
     assert "schema_hash" not in dumped
     assert "target" not in dumped
+    names = {item["function"]["name"] for item in schemas}
+    assert len(schemas) == len(names) == 2
     assert names == {"ask_user", "fetch_step_details"}
 
 

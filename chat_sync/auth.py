@@ -7,6 +7,7 @@ from django.contrib.auth.models import AnonymousUser
 from django.db import transaction
 from django.utils import timezone
 from accounts.auth.authentication import SparkJWTAuthentication
+from accounts.services.identity_scope_service import IdentityScopeService as Scope
 
 logger = logging.getLogger("chat_sync.ws")
 
@@ -29,6 +30,8 @@ def resolve_auth_from_ticket_sync(raw_ticket: str | None, websocket_path: str):
         if ticket is None or ticket.used_at is not None or ticket.expires_at <= timezone.now():
             return AnonymousUser(), {}
         if ticket.websocket_path != websocket_path:
+            return AnonymousUser(), {}
+        if ticket.user.social_identities.filter(bundle_id=Scope.TRAVEL).exists():
             return AnonymousUser(), {}
         claims = {}
         if ticket.web_session_id is not None:
@@ -64,6 +67,8 @@ def resolve_auth_from_token(raw_token: str):
             return AnonymousUser(), {}
         user, validated_token = result
         claims = dict(getattr(validated_token, "payload", {}) or {})
+        if Scope.is_travel(claims.get("bundle_id")) or Scope.scope_for_user(user) == Scope.TRAVEL:
+            return AnonymousUser(), {}
         return user, claims
     except Exception:
         logger.warning("chat ws token validation failed")

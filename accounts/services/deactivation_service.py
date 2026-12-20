@@ -24,7 +24,8 @@ from accounts.models import (
 )
 from accounts.services.apple_identity_service import AppleIdentityService
 from accounts.services.identity_scope_service import IdentityScopeService
-from accounts.services.otp_service import OTPService
+from accounts.services.legacy_email_deactivation import matches_binding
+from accounts.services.otp_service import OTPService, InvalidChallengeCode, challenge_transaction
 from subscriptions.services.ownership_service import RevenueCatSubscriptionOwnershipService
 
 logger = logging.getLogger(__name__)
@@ -58,21 +59,43 @@ class DeactivationService:
         return (identity.provider_uid if identity else "") or ""
 
     @staticmethod
-    @transaction.atomic
-    def verify_deactivation_proof(*, user, verification: dict | None, request_id: str):
+    @challenge_transaction
+    def verify_deactivation_proof(
+        *, user, verification: dict | None, request_id: str, bundle_id: str,
+        device_id: str, legacy_claims: dict | None = None,
+    ):
         if not verification:
             raise APIError("verification required", code=40061, status_code=400)
 
         verification_type = (verification.get("type") or "").strip().lower()
         now = timezone.now()
 
+        scope = IdentityScopeService.scope_for_user(user)
+        if scope != IdentityScopeService.resolve(bundle_id):
+            raise APIError("identity_scope_mismatch", code=40381, status_code=403)
+
+        if verification_type == "device":
+            from accounts.services.device_credential_service import DeviceCredentialService
+            from accounts.services.device_login_service import DeviceLoginService
+
+            if not DeviceLoginService.is_device_account(user=user) or not SocialIdentity.objects.filter(
+                user=user, bundle_id=scope, provider=SocialIdentity.Provider.DEVICE, provider_uid=device_id
+            ).exists():
+                raise APIError("device_identity_required", code=40381, status_code=403)
+            DeviceCredentialService.verify_or_register(
+                identity_scope=scope, device_id=device_id,
+                device_secret=verification.get("device_secret", ""),
+                request_id=request_id, allow_register=False,
+            )
+            return {"type": "device"}
+
         if verification_type == "apple":
             identity_token = (verification.get("identity_token") or "").strip()
             user_identifier = (verification.get("user_identifier") or "").strip()
             allowed_bundle_ids = getattr(settings, "APPLE_ALLOWED_BUNDLE_IDS", [])
-            if not allowed_bundle_ids:
+            if bundle_id not in allowed_bundle_ids:
                 raise APIError("apple bundle audience not configured", code=40062, status_code=400)
-            payload, matched_audience = AppleIdentityService.verify_identity_token(identity_token, audiences=allowed_bundle_ids)
+            payload, matched_audience = AppleIdentityService.verify_identity_token(identity_token, audiences=[bundle_id])
             subject = (payload.get("sub") or "").strip()
             if not subject or subject != user_identifier:
                 raise APIError("apple subject mismatch", code=40161, status_code=401)
@@ -94,6 +117,11 @@ class DeactivationService:
             otp = EmailOTP.objects.select_for_update().filter(otp_id=otp_id, email=email).first()
             if not otp:
                 raise APIError("OTP not found", code=40461, status_code=404)
+            legacy = matches_binding(otp=otp, user=user, claims=legacy_claims)
+            OTPService.require_context(
+                otp, bundle_id=bundle_id, device_id=device_id,
+                scene="login" if legacy else "account_deactivation",
+            )
             DeactivationService._verify_otp_row(otp=otp, code=code, now=now, invalid_code=40063)
             return {"type": "email", "otp_id": otp_id}
 
@@ -104,8 +132,9 @@ class DeactivationService:
             otp_id = (verification.get("otp_id") or "").strip()
             code = (verification.get("code") or "").strip()
             otp = PhoneOTP.objects.select_for_update().filter(otp_id=otp_id, phone_number=normalized_phone).first()
-            if not otp:
+            if not otp or otp.requested_user_id != user.id or otp.invalidated_at or otp.send_status != PhoneOTP.SendStatus.ACCEPTED:
                 raise APIError("OTP not found", code=40462, status_code=404)
+            OTPService.require_context(otp, bundle_id=bundle_id, device_id=device_id, scene="account_deactivation")
             DeactivationService._verify_otp_row(otp=otp, code=code, now=now, invalid_code=40064)
             return {"type": "phone", "otp_id": otp_id}
 
@@ -124,16 +153,34 @@ class DeactivationService:
         if otp.locked_until and otp.locked_until > now:
             raise APIError("OTP temporarily locked", code=42361, status_code=423)
 
-        expected_hash = OTPService._hash_code(code)
-        if expected_hash != otp.code_hash:
-            otp.attempts += 1
-            if otp.attempts >= OTPService.MAX_ATTEMPTS:
-                otp.locked_until = now + timedelta(minutes=OTPService.LOCKOUT_MINUTES)
-            otp.save(update_fields=["attempts", "locked_until"])
-            raise APIError("Invalid OTP", code=invalid_code, status_code=400)
+        if not OTPService.code_matches(otp, code, now):
+            raise InvalidChallengeCode("Invalid OTP", code=invalid_code, status_code=400)
 
         otp.used_at = now
         otp.save(update_fields=["used_at"])
+
+    @staticmethod
+    def _pending_work(user, scope):
+        if scope != IdentityScopeService.TRAVEL:
+            return []
+        from diary_customizations.models import Request
+        from print_orders.models import Order, PaymentAttempt, PaymentRefund
+
+        blockers = []
+        orders = Order.objects.filter(owner=user)
+        if orders.exclude(state__in=("draft", "cancelled", "completed")).exists() or orders.filter(
+            after_sale_state="open"
+        ).exists() or orders.filter(state="draft", payment_state="paid").exists():
+            blockers.append("print_fulfillment")
+        if PaymentAttempt.objects.filter(order__owner=user, active_slot__isnull=False).exists():
+            blockers.append("print_payment")
+        if PaymentRefund.objects.filter(attempt__order__owner=user).exclude(state="success").exists():
+            blockers.append("print_refund")
+        if Request.objects.filter(owner=user, deleted_at__isnull=True).exclude(
+            status__in=("draft", "completed", "cancelled", "rejected")
+        ).exists():
+            blockers.append("customization")
+        return blockers
 
     @staticmethod
     @transaction.atomic
@@ -152,6 +199,8 @@ class DeactivationService:
             "account.deactivation.service.request.begin",
             extra={"action": "account.deactivation.service.request", "request_id": request_id, "user_id": user.id},
         )
+        user = get_user_model().objects.select_for_update().get(pk=user.pk)
+        scope = IdentityScopeService.scope_for_user(user)
         existing = (
             AccountDeactivation.objects.select_for_update()
             .filter(user=user, state__in=DeactivationService.ACTIVE_STATES)
@@ -161,9 +210,14 @@ class DeactivationService:
         if existing:
             return {"deactivation_id": existing.id, "state": existing.state, "scheduled_at": existing.scheduled_at, "reused": True}
 
+        blockers = DeactivationService._pending_work(user, scope)
+        if blockers:
+            raise APIError("deactivation_pending_work", code=40984, status_code=409,
+                           details={"blockers": blockers})
         now = timezone.now()
         scheduled_at = now if immediate_deactivation else now + timedelta(hours=max(1, int(countdown_hours or 24)))
         obj = AccountDeactivation.objects.create(
+            identity_scope=scope,
             user=user,
             state=AccountDeactivation.DeactivationState.SCHEDULED,
             requested_at=now,
@@ -216,6 +270,17 @@ class DeactivationService:
             return {"deactivation_id": obj.id, "state": obj.state, "noop": True, "scheduled_at": obj.scheduled_at}
 
         user = get_user_model().objects.select_for_update().get(id=obj.user_id)
+        if not obj.identity_scope:
+            obj.identity_scope = IdentityScopeService.scope_for_user(user)
+            obj.save(update_fields=["identity_scope"])
+        if obj.state in DeactivationService.CANCELLABLE_STATES:
+            blockers = DeactivationService._pending_work(user, obj.identity_scope)
+            if blockers:
+                # A fulfillment started after scheduling. Preserve all records,
+                # surface the blocker and let the periodic scanner revisit it.
+                obj.scheduled_at = now + timedelta(hours=1)
+                obj.save(update_fields=["scheduled_at"])
+                return {"deactivation_id": obj.pk, "state": obj.state, "noop": True, "blockers": blockers}
         if not obj.freeze_email:
             obj.freeze_email = user.email or ""
         if not obj.freeze_phone_number:
@@ -225,7 +290,8 @@ class DeactivationService:
         obj.save(update_fields=["freeze_email", "freeze_phone_number", "processed_at"])
 
         if obj.state in (AccountDeactivation.DeactivationState.REQUESTED, AccountDeactivation.DeactivationState.SCHEDULED):
-            RevenueCatSubscriptionOwnershipService.tombstone_user(user=user)
+            if obj.identity_scope != IdentityScopeService.TRAVEL:
+                RevenueCatSubscriptionOwnershipService.tombstone_user(user=user)
             DeactivationService.backup_user_data(deactivation=obj, user=user, request_id=request_id)
 
         if obj.state == AccountDeactivation.DeactivationState.DATA_BACKED_UP:
@@ -308,7 +374,7 @@ class DeactivationService:
         stats: dict[str, int] = {}
         if deactivation.delete_related_data:
             stats.update(DeactivationService._delete_account_related_data(deactivation=deactivation, user=user))
-            stats.update(DeactivationService._delete_domain_related_data(user=user))
+            stats.update(DeactivationService._delete_domain_related_data(user=user, scope=deactivation.identity_scope))
 
         deactivation.state = AccountDeactivation.DeactivationState.RELATED_DATA_DELETED
         deactivation.save(update_fields=["state"])
@@ -394,6 +460,9 @@ class DeactivationService:
             "cancelled_at": obj.cancelled_at,
             "failed_at": obj.failed_at,
             "can_cancel": can_cancel,
+            "identity_scope": obj.identity_scope,
+            "affected_bundles": sorted(IdentityScopeService.bundles_for(obj.identity_scope)) if obj.identity_scope else [],
+            "blockers": DeactivationService._pending_work(obj.user, obj.identity_scope) if can_cancel else [],
             "countdown": {
                 "total_seconds": remaining_seconds,
                 "expired": remaining_seconds == 0,
@@ -488,9 +557,9 @@ class DeactivationService:
         }
         payload["accounts"]["social_identities"] = DeactivationService._rows_for_queryset(SocialIdentity.objects.filter(user=user))
         payload["accounts"]["trusted_devices"] = DeactivationService._rows_for_queryset(TrustedDevice.objects.filter(user=user))
-        payload["accounts"]["email_otps"] = DeactivationService._rows_for_queryset(EmailOTP.objects.filter(email=user.email))
+        payload["accounts"]["email_otps"] = DeactivationService._rows_for_queryset(EmailOTP.objects.filter(email=user.email, bundle_id__in=IdentityScopeService.bundles_for(deactivation.identity_scope)))
         if phone_number:
-            payload["accounts"]["phone_otps"] = DeactivationService._rows_for_queryset(PhoneOTP.objects.filter(phone_number=phone_number))
+            payload["accounts"]["phone_otps"] = DeactivationService._rows_for_queryset(PhoneOTP.objects.filter(phone_number=phone_number, bundle_id__in=IdentityScopeService.bundles_for(deactivation.identity_scope)))
         else:
             payload["accounts"]["phone_otps"] = []
 
@@ -501,7 +570,7 @@ class DeactivationService:
             "accounts.phone_otps": len(payload["accounts"]["phone_otps"]),
         }
         for model in apps.get_models():
-            if model._meta.app_label in {"medical", "chat_sync", "file_manager", "task_system", "ai_config"}:
+            if model._meta.app_label in {"medical", "chat_sync", "file_manager", "task_system", "ai_config", "diary_customizations", "support_center", "print_orders", "billing", "material_library"}:
                 data = DeactivationService._model_user_index(model=model, user_id=user.id)
                 if data["count"] > 0:
                     key = f"{model._meta.app_label}.{model.__name__}"
@@ -514,18 +583,20 @@ class DeactivationService:
         rows = []
         for obj in queryset[:limit]:
             data = model_to_dict(obj)
+            for field in ("push_token", "code_hash", "legacy_session_binding"):
+                data.pop(field, None)
             rows.append(DeactivationService._json_safe(data))
         return rows
 
     @staticmethod
     def _model_user_index(*, model, user_id: int):
         querysets = []
-        for field_name in ("user", "creator", "created_by", "operator"):
+        for field_name in ("user", "creator", "created_by", "operator", "owner", "account"):
             try:
                 field = model._meta.get_field(field_name)
             except Exception:
                 continue
-            if not getattr(field, "remote_field", None):
+            if not getattr(field, "remote_field", None) or field.related_model != get_user_model():
                 continue
             querysets.append(model._default_manager.filter(**{field.attname: user_id}))
         count = 0
@@ -540,19 +611,30 @@ class DeactivationService:
     def _delete_account_related_data(*, deactivation: AccountDeactivation, user):
         stats = {}
         stats["social_identities"] = SocialIdentity.objects.filter(user=user).delete()[0]
-        stats["email_otps"] = EmailOTP.objects.filter(email=deactivation.freeze_email).delete()[0] if deactivation.freeze_email else 0
-        stats["phone_otps"] = PhoneOTP.objects.filter(phone_number=deactivation.freeze_phone_number).delete()[0] if deactivation.freeze_phone_number else 0
+        stats["email_otps"] = EmailOTP.objects.filter(email=deactivation.freeze_email, bundle_id__in=IdentityScopeService.bundles_for(deactivation.identity_scope)).delete()[0] if deactivation.freeze_email else 0
+        stats["phone_otps"] = PhoneOTP.objects.filter(phone_number=deactivation.freeze_phone_number, bundle_id__in=IdentityScopeService.bundles_for(deactivation.identity_scope)).delete()[0] if deactivation.freeze_phone_number else 0
         stats["trusted_devices_revoked"] = TrustedDevice.objects.filter(user=user).update(is_revoked=True, push_token="", device_name="")
         stats["profile_deleted"] = AccountProfile.objects.filter(user=user).delete()[0]
         return stats
 
     @staticmethod
-    def _delete_domain_related_data(*, user):
+    def _delete_domain_related_data(*, user, scope):
         stats: dict[str, int] = {}
         now = timezone.now()
+        DeactivationService._soft_delete_queryset("file_manager", "ManagedFile", {"user_id": user.id}, {"is_deleted": True, "deleted_at": now}, stats)
+        if scope == IdentityScopeService.TRAVEL:
+            from billing.models import WalletSession
+            from diary_customizations.models import Request, Delivery
+            from material_library.models import UserSticker
+
+            # Keep order, payment, refund and fulfillment records for reconciliation.
+            stats["wallet.sessions"] = WalletSession.objects.filter(identity__account=user).delete()[0]
+            stats["customizations.revoked"] = Delivery.objects.filter(request__owner=user).update(status="withdrawn")
+            stats["customizations.deleted"] = Request.objects.filter(owner=user, deleted_at__isnull=True).update(deleted_at=now)
+            stats["personal.stickers"] = UserSticker.objects.filter(owner=user).delete()[0]
+            return stats
         DeactivationService._soft_delete_queryset("chat_sync", "ChatMessage", {"user_id": user.id}, {"tombstone": True}, stats)
         DeactivationService._soft_delete_queryset("chat_sync", "ChatThread", {"user_id": user.id}, {"is_deleted": True, "deleted_at": now}, stats)
-        DeactivationService._soft_delete_queryset("file_manager", "ManagedFile", {"user_id": user.id}, {"is_deleted": True, "deleted_at": now}, stats)
         DeactivationService._soft_delete_medical(user=user, now=now, stats=stats)
         DeactivationService._cleanup_tasks(user=user, stats=stats)
         DeactivationService._delete_optional_model("ai_config", "TrialApplication", {"user_id": user.id}, stats)

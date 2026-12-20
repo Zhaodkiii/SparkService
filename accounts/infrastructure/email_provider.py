@@ -108,7 +108,7 @@ class EmailProvider:
 
     @staticmethod
     def send_notification(
-        *, email: str, title: str, body: str, request_id: str = "", html_body: str = ""
+        *, email: str, title: str, body: str, request_id: str = "", html_body: str = "", sender: str = ""
     ) -> tuple[bool, str, str, str]:
         """
         Returns:
@@ -121,7 +121,7 @@ class EmailProvider:
         subject = (title or "通知").strip() or "通知"
         content = (body or "").strip()
         provider_message_id = f"email-{request_id or 'manual'}"
-        from_email = (getattr(settings, "DEFAULT_FROM_EMAIL", "") or "").strip() or None
+        from_email = (sender or getattr(settings, "DEFAULT_FROM_EMAIL", "") or "").strip() or None
         masked = _mask_email(to)
         try:
             message = EmailMultiAlternatives(

@@ -6,6 +6,7 @@ from django.db import IntegrityError, transaction
 from common.exceptions import APIError
 from accounts.models import TrustedDevice
 from ai_config.services import TrialService
+from accounts.services.identity_scope_service import IdentityScopeService
 
 
 def _s(data: dict, key: str, default: str = "") -> str:
@@ -51,6 +52,7 @@ def _parse_unsigned_hint_user_id(data: dict[str, Any], explicit_keys: set[str]) 
 
 
 _PROFILE_STRING_FIELDS = (
+    "push_environment",
     "app_version",
     "build_version",
     "bundle_identifier",
@@ -66,7 +68,7 @@ _PROFILE_STRING_FIELDS = (
     "country_code",
 )
 
-_PROFILE_COPY_FIELDS = _PROFILE_STRING_FIELDS + ("screen_scale", "is_simulator")
+_PROFILE_COPY_FIELDS = tuple(field for field in _PROFILE_STRING_FIELDS if field != "push_environment") + ("screen_scale", "is_simulator")
 
 _ALWAYS_APPLY_PATCH_KEYS = frozenset({"request_id"})
 
@@ -172,6 +174,7 @@ class DeviceService:
                 setattr(target, field, value)
         if source.push_token:
             target.push_token = source.push_token
+            target.push_environment = source.push_environment
         target.notifications_enabled = source.notifications_enabled
 
     @staticmethod
@@ -183,7 +186,7 @@ class DeviceService:
         explicit_keys: set[str],
     ) -> TrustedDevice | None:
         """
-        未登录登记目标行：仅 body.user_id 命中已有用户行时更新该行；否则匿名行。
+        未登录登记目标行：仅 body.user_id 命中已撤销用户行时更新该行；否则匿名行。
         不允许凭 body 创建任意用户设备行。
         """
         User = get_user_model()
@@ -193,6 +196,7 @@ class DeviceService:
                 bundle_id=bundle_id,
                 device_id=device_id,
                 user_id=hinted_user_id,
+                is_revoked=True,
             ).first()
             if hinted is not None:
                 return hinted
@@ -302,6 +306,9 @@ class DeviceService:
         if not bundle_id:
             raise APIError("bundle_id or bundle_identifier is required", code=40002, status_code=400)
 
+        if _s(data, "bundle_identifier") not in ("", bundle_id):
+            raise APIError("bundle_id mismatch", code=40044, status_code=400)
+
         patch = DeviceService._build_patch(
             data=data,
             explicit_keys=explicit_keys,
@@ -366,7 +373,8 @@ class DeviceService:
             )
             obj.save()
 
-        if user is not None:
+        if (user is not None and not IdentityScopeService.is_travel(bundle_id)
+                and IdentityScopeService.scope_for_user(user) != IdentityScopeService.TRAVEL):
             # 兼容先登录、后上报国家的客户端；沿用一次性试用规则，重复登记不续期。
             TrialService.try_grant_auto_trial_for_login_device(
                 user=user,

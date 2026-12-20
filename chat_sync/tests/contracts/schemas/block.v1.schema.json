@@ -16,7 +16,7 @@
     "anchor": {"type": ["object", "null"]},
     "payload": {
       "type": "object",
-      "description": "Tagged union of ChatMessageBlockPayload: {\"<kind>\": {\"_0\": value}}."
+      "description": "Tagged union of ChatMessageBlockPayload: {\"<snake_case_kind>\": {\"_0\": value}}."
     },
     "created_at": {"type": "string", "format": "date-time"},
     "updated_at": {"type": "string", "format": "date-time"}

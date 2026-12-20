@@ -1,4 +1,6 @@
 import logging
+import oss2
+from .legacy_upload import registered_key
 import time
 from django.db import DatabaseError
 from rest_framework import status
@@ -59,6 +61,7 @@ class ManagedFileListView(APIView):
                 "path": request.path,
                 "query": request.query_params.dict(),
                 "user_id": request.user.id,
+                "signed_url_window": int(time.time()) // 300,
                 "records": list(queryset.values_list("id", "updated_at")),
             }
         )
@@ -73,7 +76,7 @@ class ManagedFileListView(APIView):
         serializer = ManagedFileRecordSerializer(
             queryset,
             many=True,
-            context={"business_type": business_type, "business_id": business_id},
+            context={"request": request, "business_type": business_type, "business_id": business_id},
         )
         duration_ms = int((time.perf_counter() - start_time) * 1000)
         logger.info(
@@ -123,12 +126,23 @@ class FileRegistrationView(APIView):
         serializer = ManagedFileUploadSerializer(data=payload)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        from .scope import valid_attachment_key
+        if not valid_attachment_key(request.user, data["object_key"]):
+            try:
+                canonical = registered_key(request, data)
+            except oss2.exceptions.OssError:
+                return error_response(msg="attachment_verification_failed", code=5005, status_code=502)
+            if not canonical:
+                return error_response(msg="invalid_attachment_prefix", code=40382, status_code=403)
+            data["object_key"] = canonical
+            if ManagedFile.objects.filter(file_uuid=data["file_uuid"]).exists():
+                return error_response(msg="file_already_registered", code=40982, status_code=409)
 
         try:
             file_record = ManagedFile.objects.create(
                 user=request.user,
                 file_uuid=data["file_uuid"],
-                file_path=(data.get("file_path") or data["object_key"]),
+                file_path=data["object_key"],
                 original_name=data["original_name"],
                 file_ext=self._extract_ext(data["original_name"]),
                 mime_type=data["mime_type"],
@@ -167,7 +181,7 @@ class FileRegistrationView(APIView):
         return success_response(
             ManagedFileRecordSerializer(
                 file_record,
-                context={"business_type": data["business_type"], "business_id": data.get("business_id", "")},
+                context={"request": request, "business_type": data["business_type"], "business_id": data.get("business_id", "")},
             ).data,
             msg="created",
             code=0,
@@ -227,7 +241,7 @@ class ManagedFileBusinessUpdateView(APIView):
         return success_response(
             ManagedFileRecordSerializer(
                 file_record,
-                context={"business_type": data["business_type"], "business_id": data.get("business_id", "")},
+                context={"request": request, "business_type": data["business_type"], "business_id": data.get("business_id", "")},
             ).data,
             msg="updated",
             code=0,
@@ -266,7 +280,6 @@ class ManagedFileDownloadURLView(APIView):
                 "user_id": request.user.id,
                 "file_id": file_id,
                 "object_key": file_record.object_key,
-                "url_prefix": (url or "")[:80],
                 "duration_ms": duration_ms,
             },
         )

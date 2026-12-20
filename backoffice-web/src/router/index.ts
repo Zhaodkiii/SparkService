@@ -27,11 +27,24 @@ router.beforeEach(async (to) => {
     }
   }
 
-  if (to.meta.superAdminOnly && !auth.user?.is_superuser) {
+  if (auth.identity_scopes.length !== 2 && /^\/(rbac|audit|tasks)(\/|$)/.test(to.path)) {
     return '/dashboard';
+  }
+  return mayVisit(to.meta, auth) || '/dashboard';
+});
+
+export function mayVisit(meta: import('vue-router').RouteMeta, auth: ReturnType<typeof useAuthStore>) {
+  if(meta.materialAccess&&!['diary_presets.change_template','material_library.view_materiallibrary','material_library.change_materiallibrary','material_library.publish_materiallibrary','material_library.takedown_materiallibrary'].some(p=>auth.hasPermission(p))) return false;
+  if(meta.couponAccess && !auth.user?.is_superuser && !["view_printcoupon","add_printcoupon"].some(p=>auth.hasPermission("print_orders."+p))) return false;
+  if(meta.paymentAccess&&!['view_paymentattempt','query_payment','refund_order','change_paymentchannel'].some(p=>auth.hasPermission('print_orders.'+p))) return false;
+  if (meta.superAdminOnly && !auth.user?.is_superuser) {
+    return false;
+  }
+  if (typeof meta.requiredPermission === 'string' && !auth.hasPermission(meta.requiredPermission)) {
+    return false;
   }
 
   return true;
-});
+}
 
 export default router;

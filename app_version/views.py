@@ -1,13 +1,14 @@
 from datetime import timedelta
 
 from django.db import transaction
+from django.conf import settings
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.permissions import AllowAny
 from rest_framework.throttling import AnonRateThrottle
 from rest_framework.views import APIView
-from rest_framework_simplejwt.authentication import JWTAuthentication
+from common.app_scope import ScopedJWTAuthentication
 from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 
 from app_version.models import AppVersionConfig, UpdateActionLog, VersionCheckLog
@@ -40,7 +41,7 @@ def _optional_user(request):
     支持 JWT Token，解析失败返回 None
     """
     try:
-        result = JWTAuthentication().authenticate(request)
+        result = ScopedJWTAuthentication().authenticate(request)
         if result is not None:
             return result[0]
     except (InvalidToken, TokenError, AuthenticationFailed):
@@ -69,7 +70,7 @@ class VersionCheckAPI(APIView):
 
         # 2. 提取请求参数
         platform = data["platform"]  # 平台：iOS / Android
-        bundle_id = data.get("bundle_id") or ""  # 包名
+        bundle_id = data.get("bundle_id") or getattr(request, "client_bundle", "")  # 包名
         channel = data.get("channel") or AppVersionConfig.Channel.PRODUCTION  # 渠道
         current_version = data["version"]  # 当前版本号
         current_build = data.get("build") or ""  # 当前构建号
@@ -90,7 +91,7 @@ class VersionCheckAPI(APIView):
         )
 
         # 无精确匹配 → 使用通用配置（bundle_id 为空）
-        if config is None:
+        if config is None and bundle_id != settings.TRAVEL_BUNDLE_ID:
             config = config_qs.filter(bundle_id="").order_by("-created_at", "-id").first()
 
         # 4. 初始化版本判断结果
@@ -204,24 +205,21 @@ class UpdateActionAPI(APIView):
         # 2. 尝试根据 check_log_id 找到对应的版本检查记录
         check_log = None
         check_log_id = data.get("check_log_id")
+        bundle_id = data.get("bundle_id") or getattr(request, "client_bundle", "")
+        device_id = data.get("device_id") or ""
+        qs = VersionCheckLog.objects.all()
+        if bundle_id:
+            qs = qs.filter(bundle_id=bundle_id)
+        else:
+            qs = qs.exclude(bundle_id=settings.TRAVEL_BUNDLE_ID)
+        if device_id:
+            qs = qs.filter(device_id=device_id)
+        if data.get("platform"):
+            qs = qs.filter(platform=data["platform"])
         if check_log_id:
-            check_log = VersionCheckLog.objects.filter(id=check_log_id).first()
-
-        # 3. 找不到日志 → 按设备/平台/包名 查找最近1小时的检查记录
-        if check_log is None:
-            device_id = data.get("device_id") or ""
-            platform = data.get("platform") or ""
-            bundle_id = data.get("bundle_id") or ""
-            qs = VersionCheckLog.objects.filter(
-                checked_at__gte=timezone.now() - timedelta(hours=1)
-            )
-            if device_id:
-                qs = qs.filter(device_id=device_id)
-            if platform:
-                qs = qs.filter(platform=platform)
-            if bundle_id:
-                qs = qs.filter(bundle_id=bundle_id)
-            check_log = qs.order_by("-checked_at", "-id").first()
+            check_log = qs.filter(pk=check_log_id).first()
+        elif device_id:
+            check_log = qs.filter(checked_at__gte=timezone.now()-timedelta(hours=1)).order_by("-checked_at", "-id").first()
 
         # 4. 找到日志 → 创建行为记录
         if check_log is not None:

@@ -56,3 +56,20 @@ class OssSTSAPITests(APITestCase):
         bare = APIClient()
         r = bare.get("/api/v1/oss/sts/credentials/")
         self.assertIn(r.status_code, (401, 403))
+
+    @patch("file_manager.sts_utils.AcsClient")
+    def test_legacy_ocr_has_no_object_permissions(self, sdk):
+        import json
+        with self.settings(ALIYUN_ACCESS_KEY_ID="fake", ALIYUN_ACCESS_KEY_SECRET="fake",
+                           ALIYUN_OCR_STS_ROLE_ARN="test/ocr"):
+            call = sdk.return_value.do_action_with_exception
+            call.return_value = b'{"Credentials":{"AccessKeyId":"id","AccessKeySecret":"key","SecurityToken":"token"}}'
+            response = self.client.get("/api/v1/oss/ocr/sts/credentials/")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["data"]["security_token"], "token")
+            signed_request = call.call_args.args[0]
+            self.assertEqual(signed_request.get_RoleArn(), "test/ocr")
+            policy = json.loads(signed_request.get_Policy())
+            self.assertEqual(policy["Statement"], [
+                {"Action": ["ocr:RecognizeAllText"], "Effect": "Allow", "Resource": ["*"]}
+            ])

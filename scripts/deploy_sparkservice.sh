@@ -27,10 +27,16 @@ UPLOAD_DIR="$REMOTE_BASE/uploads"
 REMOTE_BIN="$REMOTE_BASE/bin"
 # 远程执行的部署脚本路径 这会是就分支。
 REMOTE_DEPLOY="$REMOTE_BIN/deploy_remote.sh"
-# 本地环境变量文件；每次发布会同步到服务器 $REMOTE_BASE/.deploy.env
+# 生产环境默认使用服务器上的配置，显式启用同步时才读取本地文件。
 DEPLOY_ENV_FILE="${DEPLOY_ENV_FILE:-$SRC_DIR/.env}"
 # 是否同步本地 .env 到服务器 .deploy.env（1=启用，0=关闭）
-SYNC_DEPLOY_ENV="${SYNC_DEPLOY_ENV:-1}"
+PRODUCTION_TRAVEL=0
+if [[ "$REMOTE_HOST" == "root@139.196.215.51" && "$REMOTE_BASE" == "/root/2026" ]]; then
+  PRODUCTION_TRAVEL=1
+  SYNC_DEPLOY_ENV="${SYNC_DEPLOY_ENV:-0}"
+else
+  SYNC_DEPLOY_ENV="${SYNC_DEPLOY_ENV:-1}"
+fi
 # 服务器 Docker Compose 使用的环境变量文件
 REMOTE_DEPLOY_ENV="$REMOTE_BASE/.deploy.env"
 # PyPI 镜像源（阿里云 HTTPS，避免新版 pip 拒绝不可信 HTTP 源）
@@ -65,6 +71,10 @@ PKG_PATH="/tmp/$PKG_NAME"
 EXCLUDES=(
   --exclude ".git"
   --exclude ".env"
+  --exclude ".env.*"
+  --exclude "数据库备份"
+  --exclude "*.sql"
+  --exclude "*.sql.gz"
   --exclude ".idea"
   --exclude ".vscode"
   --exclude ".venv"
@@ -206,26 +216,46 @@ fi
 
 # 在远程服务器创建必要目录
 ssh "$REMOTE_HOST" "mkdir -p '$UPLOAD_DIR' '$REMOTE_BIN' '$REMOTE_BASE/shared/logs' '$REMOTE_BASE/shared/media' '$REMOTE_BASE/shared/staticfiles' '$REMOTE_BASE/shared/backups'"
+# 合并生产环境只给三个 Python 服务挂载旅行配置，密钥始终留在服务器。
+COMPOSE_TEMPLATE="$SERVER_TEMPLATE_DIR/docker-compose.yml"
+if [[ "$PRODUCTION_TRAVEL" == "1" ]]; then
+  ssh "$REMOTE_HOST" "test -s '$REMOTE_BASE/shared/travel-production/travel.env' && test -s '$REMOTE_BASE/shared/travel-production/print-payment.key'"
+  COMPOSE_TEMPLATE="$(mktemp)"
+  trap 'rm -f "$COMPOSE_TEMPLATE"' EXIT
+  awk '
+    /^  [a-zA-Z0-9_-]+:/ { backend = ($1 ~ /^(web|celery_worker|celery_beat):$/) }
+    { print }
+    backend && $2 == "./.deploy.env" { print "      - ./shared/travel-production/travel.env"; envs++ }
+    backend && $2 == "./shared/staticfiles:/app/staticfiles" {
+      print "      - ./shared/travel-production/print-payment.key:/app/.secrets/print-payment.key:ro"
+      mounts++
+    }
+    END { if (envs != 3 || mounts != 3) exit 1 }
+  ' "$SERVER_TEMPLATE_DIR/docker-compose.yml" > "$COMPOSE_TEMPLATE"
+fi
 # 同步 Docker Compose 服务器模板，但不覆盖生产 .deploy.env，也不上传运行数据。
 if command -v rsync >/dev/null 2>&1; then
   rsync -az \
     --exclude ".deploy.env" \
+    --exclude ".deploy.env.bak*" \
+    --exclude "/docker-compose.yml" \
     --exclude "releases" \
     --exclude "uploads" \
     --exclude "shared" \
     "$SERVER_TEMPLATE_DIR"/ "$REMOTE_HOST:$REMOTE_BASE/"
 else
-  scp "$SERVER_TEMPLATE_DIR"/docker-compose.yml "$REMOTE_HOST:$REMOTE_BASE/"
+  scp "$SERVER_TEMPLATE_DIR"/.dockerignore "$REMOTE_HOST:$REMOTE_BASE/"
   scp "$SERVER_TEMPLATE_DIR"/.docker.env.example "$REMOTE_HOST:$REMOTE_BASE/"
   scp "$SERVER_TEMPLATE_DIR"/.deploy.env.example "$REMOTE_HOST:$REMOTE_BASE/"
   scp -r "$SERVER_TEMPLATE_DIR"/bin "$SERVER_TEMPLATE_DIR"/docker "$REMOTE_HOST:$REMOTE_BASE/"
 fi
+scp "$COMPOSE_TEMPLATE" "$REMOTE_HOST:$REMOTE_BASE/docker-compose.yml"
 # 给远程脚本添加执行权限
 ssh "$REMOTE_HOST" "chmod +x '$REMOTE_BIN'/*.sh '$REMOTE_BASE'/docker/scripts/*.sh '$REMOTE_BASE'/docker/backup/*.sh"
 
 # ========== 5.1 同步生产环境变量 ==========
 # 服务器 Docker Compose 使用 $REMOTE_BASE/.deploy.env。
-# 每次发布都用本地 SparkService/.env 覆盖服务器 .deploy.env，确保最新配置随发布生效。
+# 仅在启用同步时覆盖服务器 .deploy.env。
 if [[ "$SYNC_DEPLOY_ENV" == "1" ]]; then
   echo "==> 同步环境变量：$DEPLOY_ENV_FILE -> $REMOTE_HOST:$REMOTE_DEPLOY_ENV"
   REMOTE_ENV_TMP="$UPLOAD_DIR/.deploy.env.${TS}.tmp"

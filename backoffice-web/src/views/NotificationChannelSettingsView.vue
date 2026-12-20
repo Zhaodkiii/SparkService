@@ -8,11 +8,28 @@
         show-icon
         class="notice"
       />
+      <a-table :data-source="bindings" :row-key="(item: ChannelBinding) => item.bundle_id + item.channel"
+        :pagination="false" :loading="loading" size="small" class="notice">
+        <a-table-column title="应用" data-index="bundle_id" />
+        <a-table-column title="渠道">
+          <template #default="{record}">{{ channelLabel(record.channel) }}</template>
+        </a-table-column>
+        <a-table-column title="凭证别名" data-index="alias" />
+        <a-table-column title="推送环境">
+          <template #default="{record}">{{ record.environments.join(' / ') || '—' }}</template>
+        </a-table-column>
+        <a-table-column title="配置状态">
+          <template #default="{record}">
+            <a-tag :color="record.configured ? 'green' : 'orange'">{{ record.configured ? '已配置，待验证' : '配置不完整' }}</a-tag>
+          </template>
+        </a-table-column>
+      </a-table>
+      <h3 v-if="channels.length">平台默认配置</h3>
       <a-row :gutter="[16, 16]">
         <a-col v-for="item in channels" :key="item.channel" :span="8">
           <a-card :title="item.name" size="small" :loading="loading">
             <template #extra>
-              <a-tag :color="item.enabled ? 'green' : 'red'">{{ item.enabled ? '可用' : '未就绪' }}</a-tag>
+              <a-tag :color="item.enabled ? 'green' : 'red'">{{ item.enabled ? '已配置' : '未就绪' }}</a-tag>
             </template>
             <a-descriptions :column="1" size="small" bordered>
               <a-descriptions-item label="渠道">{{ channelLabel(item.channel) }}</a-descriptions-item>
@@ -31,9 +48,10 @@
 
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
-import { fetchNotificationChannelSettings, type NotificationChannelSetting } from '../api/modules/notifications';
+import { fetchNotificationChannelSettings, type NotificationChannelSetting, type ChannelBinding } from '../api/modules/notifications';
 
 const loading = ref(false);
+const bindings = ref<ChannelBinding[]>([]);
 const channels = ref<NotificationChannelSetting[]>([]);
 
 function channelLabel(value: string) {
@@ -67,6 +85,7 @@ async function load() {
   try {
     const data = await fetchNotificationChannelSettings();
     channels.value = data.channels;
+    bindings.value = data.bindings ?? [];
   } finally {
     loading.value = false;
   }

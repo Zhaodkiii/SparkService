@@ -3,10 +3,12 @@ import logging
 import uuid
 import base64
 from datetime import datetime, timezone
+from io import BytesIO
 
 from django.db import transaction
 from django.db.models import Max, Q
 from django.utils.dateparse import parse_datetime
+from rest_framework.parsers import FormParser, JSONParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
@@ -372,13 +374,26 @@ def _to_thread_payload(thread: ChatThread) -> dict:
     }
 
 
+class ChatPushFormParser(FormParser):
+    """Some older clients send a JSON object with a form content type."""
+
+    def parse(self, stream, media_type=None, parser_context=None):
+        raw = stream.read()
+        if raw.lstrip().startswith((b"{", b"[")):
+            return JSONParser().parse(BytesIO(raw), parser_context=parser_context)
+        return super().parse(BytesIO(raw), media_type, parser_context)
+
+
 class ChatSyncPushView(APIView):
     permission_classes = [IsAuthenticated]
+    parser_classes = [
+        ChatPushFormParser if parser is FormParser else parser
+        for parser in APIView.parser_classes
+    ]
 
     def post(self, request):
         request_id = request.headers.get("X-Request-ID", "-")
-        payload_data = _resolve_push_payload(request)
-        serializer = ChatPushRequestSerializer(data=payload_data)
+        serializer = ChatPushRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         messages_payload = serializer.validated_data["messages"]
@@ -850,7 +865,10 @@ class ChatSyncPullView(APIView):
         has_more = len(messages) > limit
         page = messages[:limit]
         last = page[-1] if page else None
+        from file_manager.chat_links import refresh_chat_downloads
+
         payload = [_to_payload(item) for item in page]
+        refresh_chat_downloads(request.user, payload)
         next_cursor = (
             _encode_cursor(dt=last.server_updated_at, tie_breaker=str(last.id))
             if last is not None
@@ -884,37 +902,3 @@ def _normalize_limit(raw: str | None, default: int, max_value: int) -> int:
     except Exception:
         return default
     return max(1, min(max_value, value))
-
-
-def _resolve_push_payload(request):
-    """
-    首选 DRF 解析后的 request.data。
-    若客户端误发 Content-Type（如 form-urlencoded）但 body 实际是 JSON，则回退到原始 body 解析，
-    避免出现 messages required 的误判。
-    """
-    if isinstance(request.data, dict) and "messages" in request.data:
-        return request.data
-
-    raw_text = request.body.decode("utf-8", errors="ignore")
-    if not raw_text:
-        return request.data
-
-    try:
-        parsed = json.loads(raw_text)
-    except json.JSONDecodeError:
-        logger.warning(
-            "chat push invalid json body request_id=%s content_type=%s body_preview=%s",
-            request.headers.get("X-Request-ID", "-"),
-            request.content_type,
-            raw_text[:256],
-        )
-        return request.data
-
-    if isinstance(parsed, dict) and "messages" in parsed:
-        logger.warning(
-            "chat push payload recovered from raw body request_id=%s content_type=%s",
-            request.headers.get("X-Request-ID", "-"),
-            request.content_type,
-        )
-        return parsed
-    return request.data

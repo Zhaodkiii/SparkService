@@ -16,6 +16,7 @@ sleep 1
 start_backend
 start_frontend
 start_open_web
+start_travel_components
 print_status
 
 echo "重启完成。"

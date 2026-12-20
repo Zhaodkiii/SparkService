@@ -94,6 +94,11 @@ class DeviceRegisterView(APIView):
 
         request_id = getattr(request, "request_id", "") or ""
         explicit_keys = set(request.data.keys())
+        from common.app_scope import allowed_bundles
+        reported = serializer.validated_data.get("bundle_id") or serializer.validated_data.get("bundle_identifier")
+        declared = getattr(request, "client_bundle", "")
+        if reported not in allowed_bundles() or (declared and declared != reported):
+            raise APIError("bundle_id mismatch", code=40044, status_code=400)
 
         if user is not None:
             data = serializer.validated_data

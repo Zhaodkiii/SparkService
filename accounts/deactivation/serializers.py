@@ -18,8 +18,10 @@ class AccountDeactivationRequestSerializer(serializers.Serializer):
         verification = attrs.get("verification")
         if verification:
             verification_type = (verification.get("type") or "").strip().lower()
-            if verification_type not in {"apple", "phone", "email"}:
+            if verification_type not in {"apple", "phone", "email", "device"}:
                 raise serializers.ValidationError({"verification": "unsupported verification type"})
+            if verification_type == "device" and not isinstance(verification.get("device_secret"), str):
+                raise serializers.ValidationError({"verification": "device_secret required"})
             if verification_type == "apple" and not verification.get("identity_token"):
                 raise serializers.ValidationError({"verification": "identity_token required"})
             if verification_type in {"phone", "email"} and (not verification.get("otp_id") or not verification.get("code")):

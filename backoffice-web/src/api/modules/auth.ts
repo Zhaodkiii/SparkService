@@ -10,6 +10,7 @@ export interface LoginResponse {
 export interface ProfileResponse {
   user: AdminUser;
   roles: string[];
+  identity_scopes: string[];
   permissions: string[];
   menus: MenuNode[];
 }

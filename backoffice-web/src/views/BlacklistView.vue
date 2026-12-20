@@ -26,6 +26,7 @@
 
       <a-table :data-source="rows" :pagination="false" row-key="id" :loading="loading" :scroll="{ x: 1500 }">
         <a-table-column title="ID" data-index="id" width="80" />
+        <a-table-column title="账号域" data-index="identity_scope" width="180" />
         <a-table-column title="维度" data-index="dimension" width="100">
           <template #default="{ record }">
             {{ dimensionLabel(record.dimension) }}
@@ -178,6 +179,11 @@
       message="选择用户或输入手机号后，将禁用账号并发送禁登短信（如有绑定手机）。封禁用户会同时拉黑其关联设备，这些设备不能再注册新账号。"
     />
     <a-form layout="vertical">
+      <a-form-item label="作用应用" required>
+        <a-select v-model:value="createModal.scope" @change="createModal.userId = undefined; searchUsers('')">
+          <a-select-option v-for="scope in auth.identity_scopes" :key="scope" :value="scope">{{ scope }}</a-select-option>
+        </a-select>
+      </a-form-item>
       <a-form-item label="添加方式">
         <a-radio-group v-model:value="createModal.mode">
           <a-radio value="phone">输入手机号</a-radio>
@@ -256,6 +262,7 @@ const hitQuery = reactive({
 });
 
 const createModal = reactive({
+  scope: auth.identity_scopes[0],
   open: false,
   loading: false,
   mode: 'phone' as 'phone' | 'user' | 'device',
@@ -355,7 +362,7 @@ function openCreateModal() {
 async function searchUsers(keyword: string) {
   createModal.userSearchLoading = true;
   try {
-    const data = await fetchUsers({ page: 1, page_size: 20, q: keyword || undefined });
+    const data = await fetchUsers({ identity_scope: createModal.scope, page: 1, page_size: 20, q: keyword || undefined });
     createModal.userOptions = data.items.map((user) => {
       const phonePart = user.phone_number ? ` ${user.phone_number}` : '';
       return {
@@ -390,7 +397,7 @@ async function submitCreate() {
         : createModal.mode === 'device'
           ? { device_id: createModal.deviceId.trim(), reason_note: createModal.reasonNote.trim() || undefined }
           : { user_id: createModal.userId, reason_note: createModal.reasonNote.trim() || undefined };
-    const result = await createAccessDenyEntry(payload);
+    const result = await createAccessDenyEntry(payload, createModal.scope);
     const smsStatus = (result.result.sms_status as string) || '';
     message.success(smsStatus ? `已添加黑名单，短信状态：${smsStatus}` : '已添加黑名单');
     createModal.open = false;

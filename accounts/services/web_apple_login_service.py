@@ -117,6 +117,8 @@ class WebAppleLoginService:
         )
         subject = (payload.get("sub") or "").strip()
         identity_scope = IdentityScopeService.resolve(service_id)
+        if identity_scope != IdentityScopeService.HEALTH:
+            raise APIError("apple_web_scope_mismatch", code=40381, status_code=403)
 
         email_from_token = (payload.get("email") or "").strip().lower()
         email_from_client = (email or "").strip().lower()

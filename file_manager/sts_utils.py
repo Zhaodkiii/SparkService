@@ -38,6 +38,7 @@ def get_sts_credentials(
     duration_seconds: Optional[int] = None,
     bucket_name: Optional[str] = None,
     region: Optional[str] = None,
+    *, object_prefix: str, ocr_only: bool = False,
 ) -> Dict[str, Any]:
     access_key_id = access_key_id or settings.ALIYUN_ACCESS_KEY_ID
     access_key_secret = access_key_secret or settings.ALIYUN_ACCESS_KEY_SECRET
@@ -53,20 +54,8 @@ def get_sts_credentials(
             "ALIYUN_ACCESS_KEY_SECRET（经 Django settings 加载）"
         )
 
-    if not role_arn:
-        logger.warning("未配置 ALIYUN_STS_ROLE_ARN，返回静态凭证（仅用于开发环境）")
-        endpoint = _endpoint_url(region)
-        expiration_utc = datetime.now(timezone.utc) + timedelta(seconds=int(duration_seconds))
-        expiration_timestamp = int(expiration_utc.timestamp())
-        return {
-            "access_key_id": access_key_id,
-            "access_key_secret": access_key_secret,
-            "security_token": "",
-            "expiration": expiration_timestamp,
-            "bucket_name": bucket_name,
-            "region": region,
-            "endpoint": endpoint,
-        }
+    if not role_arn or (not ocr_only and not object_prefix):
+        raise ValueError("STS role and user prefix are required")
 
     if not ALIYUN_SDK_AVAILABLE:
         raise RuntimeError(
@@ -90,18 +79,20 @@ def get_sts_credentials(
                         "oss:PutObject",
                         "oss:GetObject",
                         "oss:DeleteObject",
-                        "oss:ListObjects",
                         "oss:ListParts",
                         "oss:AbortMultipartUpload",
                         "oss:GetObjectMeta",
                     ],
                     "Resource": [
-                        f"acs:oss:*:*:{bucket_name}",
-                        f"acs:oss:*:*:{bucket_name}/*",
+                        f"acs:oss:*:*:{bucket_name}/{object_prefix}*",
                     ],
                 }
             ],
         }
+        if ocr_only:
+            # SparkClient calls RecognizeAllText on image bytes, never an OSS object.
+            policy["Statement"] = [{"Effect": "Allow", "Action": ["ocr:RecognizeAllText"],
+                                    "Resource": ["*"]}]
         request.set_Policy(json.dumps(policy))
 
         response = client.do_action_with_exception(request)
@@ -129,9 +120,10 @@ def get_sts_credentials(
             "security_token": credentials.get("SecurityToken") or "",
             "expiration": expiration_timestamp,
             "bucket_name": bucket_name,
+            "object_prefix": object_prefix,
             "region": region,
             "endpoint": endpoint,
         }
     except Exception as e:
         logger.exception("获取 STS 凭证失败")
-        raise RuntimeError(f"获取 STS 凭证失败: {e}") from e
+        raise RuntimeError("获取 STS 凭证失败") from e

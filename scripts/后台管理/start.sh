@@ -14,6 +14,7 @@ echo "正在启动 SparkService 本地开发环境 ..."
 start_backend
 start_frontend
 start_open_web
+start_travel_components
 print_status
 
 echo "提示: 进程在后台运行；查看日志可用 tail -f \"$BACKEND_LOG\"、\"$FRONTEND_LOG\" 或 \"$OPEN_WEB_LOG\""

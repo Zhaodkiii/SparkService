@@ -27,7 +27,7 @@ class DeactivationServiceTests(TestCase):
         SocialIdentity.objects.create(user=self.user, provider=SocialIdentity.Provider.PHONE, provider_uid="+8613800000000", bundle_id="com.spark")
         TrustedDevice.objects.create(user=self.user, bundle_id="com.spark", device_id="device-1", push_token="push", device_name="phone")
         EmailOTP.objects.create(
-            otp_id="email-otp",
+            otp_id="email-otp", bundle_id="com.spark",
             email=self.user.email,
             code_hash=OTPService._hash_code("123456"),
             expires_at=timezone.now() + timedelta(minutes=5),

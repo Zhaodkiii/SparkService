@@ -7,9 +7,8 @@ class PasswordLoginSerializer(serializers.Serializer):
     identifier = serializers.CharField(max_length=128)
     password = serializers.CharField(write_only=True, trim_whitespace=False, min_length=1)
 
-    # Optional client context for audit.
-    bundle_id = serializers.CharField(max_length=128, required=False, allow_blank=True)
-    device_id = serializers.CharField(max_length=128, required=False, allow_blank=True)
+    bundle_id = serializers.CharField(max_length=128)
+    device_id = serializers.CharField(max_length=128)
 
 
 class TokenRefreshSerializer(serializers.Serializer):
@@ -19,6 +18,8 @@ class TokenRefreshSerializer(serializers.Serializer):
     device_id = serializers.CharField(max_length=255, required=False, allow_blank=True)
 
     def validate(self, attrs):
+        if attrs.get("refresh") and attrs.get("refresh_token") and attrs["refresh"] != attrs["refresh_token"]:
+            raise serializers.ValidationError({"refresh": "inconsistent refresh tokens"})
         refresh_token = attrs.get("refresh_token") or attrs.get("refresh")
         if not refresh_token:
             raise serializers.ValidationError({"refresh_token": "This field is required."})

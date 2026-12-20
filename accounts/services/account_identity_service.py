@@ -22,7 +22,7 @@ from accounts.models import (
 from accounts.services.access_control_service import AccessControlService
 from accounts.services.apple_identity_service import AppleIdentityService
 from accounts.services.identity_scope_service import IdentityScopeService
-from accounts.services.otp_service import OTPService
+from accounts.services.otp_service import OTPService, InvalidChallengeCode, challenge_transaction
 from accounts.services.phone_number_service import PhoneNumberService
 from common.exceptions import APIError
 
@@ -45,6 +45,8 @@ class AccountIdentityService:
     def list_identities(*, user, bundle_id: str) -> dict[str, Any]:
         real_bundle_id = (bundle_id or "").strip()
         identity_scope = IdentityScopeService.resolve(real_bundle_id)
+        if identity_scope != IdentityScopeService.scope_for_user(user):
+            raise APIError("identity_scope_mismatch", code=40381, status_code=403)
         bound_by_provider = {
             identity.provider: identity
             for identity in SocialIdentity.objects.filter(
@@ -90,6 +92,8 @@ class AccountIdentityService:
         provider = AccountIdentityService._normalize_provider(provider)
         real_bundle_id = (bundle_id or "").strip()
         identity_scope = IdentityScopeService.resolve(real_bundle_id)
+        if identity_scope != IdentityScopeService.scope_for_user(user):
+            raise APIError("identity_scope_mismatch", code=40381, status_code=403)
         identity = AccountIdentityService._require_bound_identity(
             user=user,
             identity_scope=identity_scope,
@@ -129,7 +133,7 @@ class AccountIdentityService:
         raise APIError("unsupported_provider", code=40070, status_code=400)
 
     @staticmethod
-    @transaction.atomic
+    @challenge_transaction
     def verify_and_issue_ticket(
         *,
         user,
@@ -148,6 +152,8 @@ class AccountIdentityService:
         provider = AccountIdentityService._normalize_provider(provider)
         real_bundle_id = (bundle_id or "").strip()
         identity_scope = IdentityScopeService.resolve(real_bundle_id)
+        if identity_scope != IdentityScopeService.scope_for_user(user):
+            raise APIError("identity_scope_mismatch", code=40381, status_code=403)
         identity = AccountIdentityService._require_bound_identity(
             user=user,
             identity_scope=identity_scope,
@@ -156,6 +162,7 @@ class AccountIdentityService:
 
         if provider in (SocialIdentity.Provider.PHONE, SocialIdentity.Provider.EMAIL):
             AccountIdentityService._consume_bound_otp(
+                device_id=device_id,
                 provider=provider,
                 provider_uid=identity.provider_uid,
                 otp_id=otp_id,
@@ -197,7 +204,7 @@ class AccountIdentityService:
         return {"verification_ticket": ticket_plain, "expires_in": expires_in}
 
     @staticmethod
-    @transaction.atomic
+    @challenge_transaction
     def bind_identity(
         *,
         user,
@@ -216,6 +223,8 @@ class AccountIdentityService:
         provider = AccountIdentityService._normalize_provider(provider)
         real_bundle_id = (bundle_id or "").strip()
         identity_scope = IdentityScopeService.resolve(real_bundle_id)
+        if identity_scope != IdentityScopeService.scope_for_user(user):
+            raise APIError("identity_scope_mismatch", code=40381, status_code=403)
 
         ticket = AccountIdentityService._lock_valid_ticket(
             user=user,
@@ -223,6 +232,8 @@ class AccountIdentityService:
             purpose=AccountIdentityVerificationTicket.Purpose.BIND_IDENTITY,
             identity_scope=identity_scope,
         )
+        if ticket.bundle_id != real_bundle_id or ticket.device_id != device_id:
+            raise APIError("verification_ticket_invalid", code=40083, status_code=400)
 
         if provider == SocialIdentity.Provider.APPLE:
             provider_uid = AccountIdentityService._resolve_apple_provider_uid(
@@ -256,7 +267,7 @@ class AccountIdentityService:
                 otp_id=otp_id,
                 code=code,
                 bundle_id=real_bundle_id,
-                error_prefix="target",
+                error_prefix="target", device_id=device_id, scene="identity_bind",
             )
         else:
             raise APIError("unsupported_provider", code=40070, status_code=400)
@@ -306,7 +317,7 @@ class AccountIdentityService:
         return AccountIdentityService.list_identities(user=user, bundle_id=real_bundle_id)
 
     @staticmethod
-    @transaction.atomic
+    @challenge_transaction
     def change_identity(
         *,
         user,
@@ -325,6 +336,8 @@ class AccountIdentityService:
 
         real_bundle_id = (bundle_id or "").strip()
         identity_scope = IdentityScopeService.resolve(real_bundle_id)
+        if identity_scope != IdentityScopeService.scope_for_user(user):
+            raise APIError("identity_scope_mismatch", code=40381, status_code=403)
 
         ticket = AccountIdentityService._lock_valid_ticket(
             user=user,
@@ -332,6 +345,8 @@ class AccountIdentityService:
             purpose=AccountIdentityVerificationTicket.Purpose.CHANGE_IDENTITY,
             identity_scope=identity_scope,
         )
+        if ticket.bundle_id != real_bundle_id or ticket.device_id != device_id:
+            raise APIError("verification_ticket_invalid", code=40083, status_code=400)
 
         current = AccountIdentityService._require_bound_identity(
             user=user,
@@ -351,7 +366,7 @@ class AccountIdentityService:
             otp_id=new_otp_id,
             code=new_code,
             bundle_id=real_bundle_id,
-            error_prefix="target",
+            error_prefix="target", device_id=device_id, scene="identity_change",
         )
 
         # Ensure new target is free or owned by inactive user (then rebind that row away).
@@ -642,14 +657,14 @@ class AccountIdentityService:
         return ticket
 
     @staticmethod
-    def _consume_bound_otp(*, provider: str, provider_uid: str, otp_id: str, code: str, bundle_id: str):
+    def _consume_bound_otp(*, device_id: str, provider: str, provider_uid: str, otp_id: str, code: str, bundle_id: str):
         AccountIdentityService._consume_target_otp(
             provider=provider,
             provider_uid=provider_uid,
             otp_id=otp_id,
             code=code,
             bundle_id=bundle_id,
-            error_prefix="otp",
+            error_prefix="otp", device_id=device_id, scene="identity_reauth",
         )
 
     @staticmethod
@@ -660,6 +675,8 @@ class AccountIdentityService:
         otp_id: str,
         code: str,
         bundle_id: str,
+        device_id: str,
+        scene: str,
         error_prefix: str = "target",
     ):
         now = timezone.now()
@@ -670,6 +687,7 @@ class AccountIdentityService:
             otp = EmailOTP.objects.select_for_update().filter(otp_id=otp_id, email=provider_uid).first()
             if not otp:
                 raise APIError(f"{error_prefix}_otp_invalid", code=40075, status_code=400)
+            OTPService.require_context(otp, bundle_id=bundle_id, device_id=device_id, scene=scene)
             AccountIdentityService._verify_otp_row(
                 otp=otp,
                 code=code,
@@ -699,6 +717,7 @@ class AccountIdentityService:
                 PhoneOTP.SendStatus.SUBMIT_UNKNOWN,
             }:
                 raise APIError("OTP SMS not sent", code=40046, status_code=400)
+            OTPService.require_context(otp, bundle_id=bundle_id, device_id=device_id, scene=scene)
             AccountIdentityService._verify_otp_row(
                 otp=otp,
                 code=code,
@@ -721,15 +740,8 @@ class AccountIdentityService:
         if otp.locked_until and otp.locked_until > now:
             raise APIError("OTP temporarily locked", code=42301, status_code=423)
 
-        expected_hash = OTPService._hash_code(code)
-        if expected_hash != otp.code_hash:
-            otp.attempts += 1
-            update_fields = ["attempts"]
-            if otp.attempts >= OTPService.MAX_ATTEMPTS:
-                otp.locked_until = now + timedelta(minutes=OTPService.LOCKOUT_MINUTES)
-                update_fields.append("locked_until")
-            otp.save(update_fields=update_fields)
-            raise APIError(invalid_msg, code=invalid_code, status_code=400)
+        if not OTPService.code_matches(otp, code, now):
+            raise InvalidChallengeCode(invalid_msg, code=invalid_code, status_code=400)
 
         otp.used_at = now
         otp.save(update_fields=["used_at"])

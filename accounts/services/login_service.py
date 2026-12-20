@@ -8,7 +8,7 @@ from django.conf import settings
 from django.db import transaction
 from django.db.utils import IntegrityError, OperationalError, ProgrammingError
 from common.exceptions import APIError
-from accounts.models import LoginAudit, SocialIdentity
+from accounts.models import LoginAudit, SocialIdentity, TravelImportMap
 from accounts.services.access_control_service import AccessControlService
 from accounts.services.login_audit_service import LoginAuditService
 from accounts.services.apple_identity_service import AppleIdentityService
@@ -47,6 +47,8 @@ class LoginService:
             bundle_id=bundle_id,
             request_id=request_id,
         )
+        if IdentityScopeService.is_travel(bundle_id) or IdentityScopeService.scope_for_user(user) == IdentityScopeService.TRAVEL:
+            return
         LoginService._try_grant_auto_trial(
             user=user,
             bundle_id=bundle_id,
@@ -61,8 +63,13 @@ class LoginService:
     @staticmethod
     def _apply_is_pro(*, user, payload: dict[str, Any]) -> dict[str, Any]:
         """在设备关联与自动发放完成后写入最终 is_pro。"""
-        payload["is_pro"] = ProEntitlementResolver.is_pro_user(user=user)
+        payload["is_pro"] = LoginService._health_pro(user)
         return payload
+
+    @staticmethod
+    def _health_pro(user):
+        return (IdentityScopeService.scope_for_user(user) != IdentityScopeService.TRAVEL
+                and ProEntitlementResolver.is_pro_user(user=user))
 
     @staticmethod
     def _load_apple_identity_for_update(*, bundle_id: str, subject: str, request_id: str):
@@ -102,14 +109,23 @@ class LoginService:
 
     @staticmethod
     def _find_user_by_identifier(identifier: str, *, bundle_id: str = ""):
-        User = get_user_model()
         identifier = identifier.strip()
         normalized_bundle_id = (bundle_id or "").strip()
         identity_scope = IdentityScopeService.resolve(normalized_bundle_id)
 
+        if not identity_scope:
+            return None
+        users = IdentityScopeService.scoped_users(normalized_bundle_id)
+
+        def unique_match(**filters):
+            matches = list(users.filter(**filters)[:2])
+            if len(matches) != 1 or IdentityScopeService.scope_for_user(matches[0]) != identity_scope:
+                return None
+            return matches[0]
+
         # email
         if "@" in identifier:
-            return User.objects.filter(email__iexact=identifier).first()
+            return unique_match(email__iexact=identifier)
 
         # phone
         if identifier.startswith(("+", "00")) or (identifier.isdigit() and len(identifier) >= 7):
@@ -125,11 +141,20 @@ class LoginService:
                 if identity_scope:
                     queryset = queryset.filter(bundle_id=identity_scope)
                 identity = queryset.first()
-                if identity:
+                if identity and IdentityScopeService.scope_for_user(identity.user) == identity_scope:
                     return identity.user
 
-        # username
-        return User.objects.filter(username__iexact=identifier).first()
+        # Only an imported travel username that collided with a legacy
+        # Reference login has an alias. Never resolve one outside its domain.
+        if identity_scope == IdentityScopeService.TRAVEL:
+            from django.db.models import Q
+            alias = TravelImportMap.objects.filter(
+                identity_scope=identity_scope, model_label="auth.user", username_alias__iexact=identifier,
+            ).first()
+            if alias:
+                users = users.filter(Q(username__iexact=identifier) | Q(pk=alias.target_pk))
+                return unique_match()
+        return unique_match(username__iexact=identifier)
 
     @staticmethod
     def _normalize_apple_full_name(full_name: str) -> str:
@@ -204,6 +229,8 @@ class LoginService:
             "密码登录鉴权开始",
             extra={"action": "auth.password.authenticate", "request_id": request_id, "provider": provider},
         )
+        if not bundle_id or not device_id:
+            raise APIError("bundle_id and device_id are required", code=40024, status_code=400)
         parsed = AccessControlService.parse_identifier_for_deny(identifier)
         AccessControlService.check(
             email=parsed.get("email", ""),
@@ -522,7 +549,7 @@ class LoginService:
             "user_id": user.id,
             "email": user.email or "",
             "display_name": LoginService._resolve_user_display_name(user=user),
-            "is_pro": ProEntitlementResolver.is_pro_user(user=user),
+            "is_pro": LoginService._health_pro(user),
             "is_new_user": False,
             "sign_in_method": sign_in_method,
             "is_device_account": is_device_account,

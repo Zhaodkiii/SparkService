@@ -5,6 +5,7 @@ import { adminLogin, fetchAdminProfile } from '../api/modules/auth';
 interface AuthState {
   user: AdminUser | null;
   roles: string[];
+  identity_scopes: string[];
   permissions: string[];
   menus: MenuNode[];
   accessToken: string;
@@ -15,6 +16,7 @@ export const useAuthStore = defineStore('auth', {
   state: (): AuthState => ({
     user: null,
     roles: [],
+    identity_scopes: [],
     permissions: [],
     menus: [],
     accessToken: localStorage.getItem('admin_access_token') || '',
@@ -37,6 +39,7 @@ export const useAuthStore = defineStore('auth', {
       const data = await fetchAdminProfile();
       this.user = data.user;
       this.roles = data.roles;
+      this.identity_scopes = data.identity_scopes ?? [];
       this.permissions = data.permissions;
       this.menus = data.menus;
     },
@@ -49,6 +52,7 @@ export const useAuthStore = defineStore('auth', {
     logout() {
       this.user = null;
       this.roles = [];
+      this.identity_scopes = [];
       this.permissions = [];
       this.menus = [];
       this.accessToken = '';

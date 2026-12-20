@@ -19,6 +19,7 @@ from accounts.models import (
 from accounts.services.login_audit_service import LoginAuditService
 from accounts.services.phone_number_service import PhoneNumberService
 from common.exceptions import APIError
+from accounts.services.identity_scope_service import IdentityScopeService as Scope
 
 flow_logger = logging.getLogger("accounts.flow")
 
@@ -67,14 +68,14 @@ class AccessControlService:
         return pairs
 
     @staticmethod
-    def find_active_hit(*, user_id: int | None = None, email: str = "", phone: str = "") -> AccessDenyEntry | None:
+    def find_active_hit(*, bundle_id: str = "", user_id: int | None = None, email: str = "", phone: str = "") -> AccessDenyEntry | None:
         pairs = AccessControlService._build_candidate_pairs(user_id=user_id, email=email, phone=phone)
         if not pairs:
             return None
         query = Q()
         for dimension, value in pairs:
             query |= Q(dimension=dimension, dimension_value=value)
-        return AccessControlService._active_queryset().filter(query).order_by("-created_at").first()
+        return AccessControlService._active_queryset().filter(query, identity_scope__in=("*", Scope.resolve(bundle_id) or Scope.HEALTH)).order_by("-created_at").first()
 
     @staticmethod
     def _record_hit(
@@ -167,7 +168,7 @@ class AccessControlService:
         user_agent: str = "",
         action: str = AccessDenyHit.Action.LOGIN,
     ) -> None:
-        hit = AccessControlService.find_active_hit(user_id=user_id, email=email, phone=phone)
+        hit = AccessControlService.find_active_hit(bundle_id=bundle_id, user_id=user_id, email=email, phone=phone)
         if hit is None:
             return
         AccessControlService._record_hit(
@@ -222,7 +223,7 @@ class AccessControlService:
         )
 
     @staticmethod
-    def find_active_device_hit(*, device_id: str) -> AccessDenyEntry | None:
+    def find_active_device_hit(*, device_id: str, bundle_id: str = "") -> AccessDenyEntry | None:
         normalized = AccessControlService.normalize_device_id(device_id)
         if not normalized:
             return None
@@ -231,6 +232,7 @@ class AccessControlService:
             .filter(
                 dimension=AccessDenyEntry.Dimension.DEVICE,
                 dimension_value=normalized,
+                identity_scope__in=("*", Scope.resolve(bundle_id) or Scope.HEALTH),
             )
             .order_by("-created_at")
             .first()
@@ -248,7 +250,7 @@ class AccessControlService:
         action: str = AccessDenyHit.Action.REGISTER,
         phone: str = "",
     ) -> None:
-        hit = AccessControlService.find_active_device_hit(device_id=device_id)
+        hit = AccessControlService.find_active_device_hit(device_id=device_id, bundle_id=bundle_id)
         if hit is None:
             return
         action_key = action or AccessDenyHit.Action.REGISTER
@@ -354,6 +356,7 @@ class AccessControlService:
     @staticmethod
     def _ensure_entry(
         *,
+        identity_scope: str,
         dimension: str,
         dimension_value: str,
         source: str,
@@ -363,12 +366,14 @@ class AccessControlService:
         metadata: dict[str, Any] | None = None,
     ) -> tuple[AccessDenyEntry, bool]:
         existing = AccessControlService._active_queryset().filter(
+            identity_scope=identity_scope,
             dimension=dimension,
             dimension_value=dimension_value,
         ).first()
         if existing is not None:
             return existing, False
         entry = AccessDenyEntry.objects.create(
+            identity_scope=identity_scope,
             dimension=dimension,
             dimension_value=dimension_value,
             reason_code="account_banned",
@@ -395,13 +400,14 @@ class AccessControlService:
         )
 
     @staticmethod
-    def _send_ban_sms(*, phone_number: str, user_id: int | None, request_id: str) -> dict[str, Any]:
+    def _send_ban_sms(*, identity_scope: str, phone_number: str, user_id: int | None, request_id: str) -> dict[str, Any]:
         phone = (phone_number or "").strip()
         if not phone:
             return {"sms_status": "skipped", "sms_reason": "phone_not_bound"}
         from notification_center.services import NotificationCenterService
 
         ok, reason, provider_message_id = NotificationCenterService.send_account_banned_sms(
+            bundle_id=identity_scope,
             phone_number=phone,
             user_id=user_id,
             request_id=request_id or uuid.uuid4().hex,
@@ -413,7 +419,7 @@ class AccessControlService:
         }
 
     @staticmethod
-    def _find_bannable_users_by_phone(*, normalized_phone: str):
+    def _find_bannable_users_by_phone(*, identity_scope: str, normalized_phone: str):
         User = get_user_model()
         user_ids = list(
             SocialIdentity.objects.filter(
@@ -424,7 +430,7 @@ class AccessControlService:
         users = []
         for user_id in user_ids:
             user = User.objects.filter(id=user_id).first()
-            if user is None:
+            if user is None or Scope.scope_for_user(user) != identity_scope:
                 continue
             if getattr(user, "is_staff", False) or getattr(user, "is_superuser", False):
                 continue
@@ -432,7 +438,7 @@ class AccessControlService:
         return users
 
     @staticmethod
-    def _find_bannable_users_by_email(*, normalized_email: str):
+    def _find_bannable_users_by_email(*, identity_scope: str, normalized_email: str):
         User = get_user_model()
         user_ids = set(
             SocialIdentity.objects.filter(
@@ -444,7 +450,7 @@ class AccessControlService:
         users = []
         for user_id in user_ids:
             user = User.objects.filter(id=user_id).first()
-            if user is None:
+            if user is None or Scope.scope_for_user(user) != identity_scope:
                 continue
             if getattr(user, "is_staff", False) or getattr(user, "is_superuser", False):
                 continue
@@ -465,7 +471,9 @@ class AccessControlService:
         if getattr(user, "is_staff", False) or getattr(user, "is_superuser", False):
             raise APIError("cannot_ban_admin_user", code=40072, status_code=400)
 
+        identity_scope = Scope.scope_for_user(user)
         user_entry, user_created = AccessControlService._ensure_entry(
+            identity_scope=identity_scope,
             dimension=AccessDenyEntry.Dimension.USER_ID,
             dimension_value=str(user.id),
             source=AccessDenyEntry.Source.ADMIN,
@@ -478,6 +486,7 @@ class AccessControlService:
             identities = AccessControlService._collect_user_identities(user=user)
             for email in identities["emails"]:
                 entry, created = AccessControlService._ensure_entry(
+                    identity_scope=identity_scope,
                     dimension=AccessDenyEntry.Dimension.EMAIL,
                     dimension_value=email,
                     source=AccessDenyEntry.Source.AUTO_EXPAND,
@@ -488,6 +497,7 @@ class AccessControlService:
                     expanded_entries.append(entry.id)
             for phone in identities["phones"]:
                 entry, created = AccessControlService._ensure_entry(
+                    identity_scope=identity_scope,
                     dimension=AccessDenyEntry.Dimension.PHONE,
                     dimension_value=phone,
                     source=AccessDenyEntry.Source.AUTO_EXPAND,
@@ -499,6 +509,7 @@ class AccessControlService:
 
         for device_id in AccessControlService._collect_user_device_ids(user=user):
             entry, created = AccessControlService._ensure_entry(
+                identity_scope=identity_scope,
                 dimension=AccessDenyEntry.Dimension.DEVICE,
                 dimension_value=device_id,
                 source=AccessDenyEntry.Source.AUTO_EXPAND,
@@ -512,6 +523,7 @@ class AccessControlService:
         sms_result = {"sms_status": "skipped", "sms_reason": "send_disabled"}
         if send_sms:
             sms_result = AccessControlService._send_ban_sms(
+                identity_scope=identity_scope,
                 phone_number=AccessControlService._phone_for_user(user),
                 user_id=user.id,
                 request_id=request_id,
@@ -531,13 +543,14 @@ class AccessControlService:
     @transaction.atomic
     def ban_phone(
         *,
+        identity_scope: str = Scope.HEALTH,
         phone_number: str,
         reason_note: str = "",
         created_by_id: int | None = None,
         request_id: str = "",
     ) -> dict[str, Any]:
         normalized_phone = AccessControlService.normalize_phone(phone_number)
-        bannable_users = AccessControlService._find_bannable_users_by_phone(normalized_phone=normalized_phone)
+        bannable_users = AccessControlService._find_bannable_users_by_phone(identity_scope=identity_scope, normalized_phone=normalized_phone)
         if bannable_users:
             user_results: list[dict[str, Any]] = []
             for index, user in enumerate(bannable_users):
@@ -564,6 +577,7 @@ class AccessControlService:
             }
 
         phone_entry, phone_created = AccessControlService._ensure_entry(
+            identity_scope=identity_scope,
             dimension=AccessDenyEntry.Dimension.PHONE,
             dimension_value=normalized_phone,
             source=AccessDenyEntry.Source.ADMIN,
@@ -571,6 +585,7 @@ class AccessControlService:
             created_by_id=created_by_id,
         )
         sms_result = AccessControlService._send_ban_sms(
+            identity_scope=identity_scope,
             phone_number=normalized_phone,
             user_id=None,
             request_id=request_id,
@@ -591,13 +606,14 @@ class AccessControlService:
     @transaction.atomic
     def ban_email(
         *,
+        identity_scope: str = Scope.HEALTH,
         email: str,
         reason_note: str = "",
         created_by_id: int | None = None,
         request_id: str = "",
     ) -> dict[str, Any]:
         normalized_email = AccessControlService.normalize_email(email)
-        bannable_users = AccessControlService._find_bannable_users_by_email(normalized_email=normalized_email)
+        bannable_users = AccessControlService._find_bannable_users_by_email(identity_scope=identity_scope, normalized_email=normalized_email)
         if bannable_users:
             user_results: list[dict[str, Any]] = []
             for index, user in enumerate(bannable_users):
@@ -624,6 +640,7 @@ class AccessControlService:
             }
 
         email_entry, email_created = AccessControlService._ensure_entry(
+            identity_scope=identity_scope,
             dimension=AccessDenyEntry.Dimension.EMAIL,
             dimension_value=normalized_email,
             source=AccessDenyEntry.Source.ADMIN,
@@ -646,6 +663,7 @@ class AccessControlService:
     @transaction.atomic
     def ban_device(
         *,
+        identity_scope: str = Scope.HEALTH,
         device_id: str,
         reason_note: str = "",
         created_by_id: int | None = None,
@@ -654,6 +672,7 @@ class AccessControlService:
         if not normalized_device_id:
             raise APIError("device_id_required", code=40061, status_code=400)
         device_entry, device_created = AccessControlService._ensure_entry(
+            identity_scope=identity_scope,
             dimension=AccessDenyEntry.Dimension.DEVICE,
             dimension_value=normalized_device_id,
             source=AccessDenyEntry.Source.ADMIN,

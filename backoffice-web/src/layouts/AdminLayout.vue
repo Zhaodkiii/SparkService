@@ -1,6 +1,6 @@
 <template>
   <a-layout class="layout-root">
-    <a-layout-sider :collapsed="collapsed" collapsible @collapse="(v: boolean) => (collapsed = v)">
+    <a-layout-sider class="admin-sidebar" :collapsed="collapsed" collapsible @collapse="(v: boolean) => (collapsed = v)">
       <div class="logo">Spark Admin</div>
       <a-menu
         theme="dark"
@@ -64,6 +64,7 @@
 <script setup lang="ts">
 import { computed, provide, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { buildMenus, travelGroups } from './adminMenus';
 import { useAuthStore } from '../stores/auth';
 import { updateTabTitleKey } from '../composables/useAdminTabs';
 
@@ -171,6 +172,7 @@ const fallbackMenus = [
     ],
   },
   { code: 'menu:subscriptions', name: '订阅与权益', path: '/subscriptions', children: [] },
+  { code: 'menu:system:applications', name: '应用与凭证', path: '/system/applications', children: [] },
   { code: 'menu:rbac', name: '权限管理', path: '/rbac', children: [] },
   {
     code: 'menu:audit',
@@ -218,13 +220,7 @@ const fallbackMenus = [
   },
 ];
 
-const menus = computed(() => {
-  const source = auth.menus.length ? auth.menus : fallbackMenus;
-  if (auth.user?.is_superuser) {
-    return source;
-  }
-  return source.filter((item) => item.code !== 'menu:conversations');
-});
+const menus = computed(() => buildMenus(auth, router, fallbackMenus));
 
 const menuItems = computed(() =>
   menus.value.map((item) => ({
@@ -239,6 +235,8 @@ const menuItems = computed(() =>
 );
 
 function resolveOpenKeys(path: string) {
+  const travelGroup = travelGroups.find(group => group.pages.some(page => path === page || path.startsWith(page + '/')));
+  if (travelGroup) return [travelGroup.path];
   if (path.startsWith('/ai-config/')) {
     return ['/ai-config'];
   }
@@ -347,6 +345,17 @@ function logout() {
 <style scoped>
 .layout-root {
   min-height: 100vh;
+}
+.admin-sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  height: 100dvh;
+}
+.admin-sidebar :deep(.ant-layout-sider-children) {
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
 }
 .logo {
   height: 48px;

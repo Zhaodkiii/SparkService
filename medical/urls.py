@@ -136,6 +136,7 @@ urlpatterns = [
     path("medicine-cabinet/summary/", FamilyMedicineCabinetSummaryAPI.as_view(), name="medical-medicine-cabinet-summary"),  # 家庭药箱汇总（按入口成员推导创建者范围）
     path("workflows/case-documents/save/", MedicalCaseWorkflowSaveView.as_view(), name="medical-workflow-case-save"),  # 工作流：保存病例文档
     path("workflows/health-exams/save/", HealthExamWorkflowSaveView.as_view(), name="medical-workflow-health-exam-save"),  # 工作流：保存体检报告
+    path("workflows/medical-reports/save/", MedicalReportWorkflowSaveView.as_view(), name="medical-workflow-medical-report-save"),
     path("workflows/medical-reports/create/", MedicalReportWorkflowSaveView.as_view(), name="medical-workflow-medical-report-create"),  # 工作流：创建检查/检验报告
     path("workflows/medication-plans/save/", MedicationPlanWorkflowSaveView.as_view(), name="medical-workflow-medication-plan-save"),  # 工作流：保存用药计划（可含药箱）
     path("workflows/prescriptions/batch-save/", PrescriptionBatchWorkflowSaveView.as_view(), name="medical-workflow-prescription-batch-save"),  # 工作流：批量保存处方（不创建病历）

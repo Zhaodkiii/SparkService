@@ -19,6 +19,7 @@ export interface MenuNode {
 }
 
 export interface AdminUser {
+  identity_scope?: string;
   id: number;
   username: string;
   display_name: string;

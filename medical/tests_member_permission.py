@@ -1,5 +1,6 @@
 from unittest.mock import patch
 
+from django.test import override_settings
 from django.contrib.auth import get_user_model
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -346,9 +347,12 @@ class MemberInviteBundleIsolationTests(APITestCase):
         self.assertEqual(data["normalized_phone"], PHONE_E164)
 
     @patch("medical.services.member_invite_delivery._deliver")
+    @override_settings(ADDITIONAL_CLIENT_BUNDLES=("cn.Zhaodk.Other",))
     def test_invite_api_no_match_in_bundle_allows_sms_direct(self, deliver_mock):
         deliver_mock.return_value = DeliveryResult("sms", "sent", "ok")
         inviter = User.objects.create_user(username="inviter_api2", email="ib@example.com", password="pass12345")
+        SocialIdentity.objects.create(user=inviter, bundle_id="cn.Zhaodk.Other",
+                                      provider="device", provider_uid="inviter-other")
         member = Member.objects.create(name="API成员2", gender="male", user=inviter)
         binding_service.create_owner_binding(user=inviter, member=member, relationship="self")
 

@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Optional
 
 from django.conf import settings
+from notification_center.channels import apns_settings
 
 try:
     import jwt  # type: ignore
@@ -21,8 +22,8 @@ class APNsProvider:
     BAD_TOKEN_REASONS = {"BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic"}
 
     @staticmethod
-    def _load_private_key() -> Optional[str]:
-        path = (getattr(settings, "APNS_AUTH_KEY_PATH", "") or "").strip()
+    def _load_private_key(config) -> Optional[str]:
+        path = (config.get("key_path") or "").strip()
         if not path:
             return None
         key_file = Path(path)
@@ -31,15 +32,15 @@ class APNsProvider:
         return key_file.read_text(encoding="utf-8")
 
     @staticmethod
-    def _build_jwt() -> Optional[str]:
+    def _build_jwt(config) -> Optional[str]:
         if jwt is None:
             return None
-        key_pem = APNsProvider._load_private_key()
+        key_pem = APNsProvider._load_private_key(config)
         if not key_pem:
             return None
 
-        key_id = (getattr(settings, "APNS_KEY_ID", "") or "").strip()
-        team_id = (getattr(settings, "APNS_TEAM_ID", "") or "").strip()
+        key_id = (config.get("key_id") or "").strip()
+        team_id = (config.get("team_id") or "").strip()
         if not key_id or not team_id:
             return None
 
@@ -52,12 +53,12 @@ class APNsProvider:
         return token if isinstance(token, str) else token.decode("utf-8")
 
     @staticmethod
-    def _base_url() -> str:
-        sandbox = bool(getattr(settings, "APNS_USE_SANDBOX", True))
+    def _base_url(environment) -> str:
+        sandbox = environment == "sandbox"
         return "https://api.sandbox.push.apple.com" if sandbox else "https://api.push.apple.com"
 
     @staticmethod
-    def send(*, device_token: str, title: str, body: str, payload: Optional[dict] = None, topic: str = "") -> tuple[bool, str, str]:
+    def send(*, device_token: str, title: str, body: str, payload: Optional[dict] = None, topic: str = "", environment: str = "", expiration: int | None = None, collapse_id: str = "", thread_id: str = "", category: str = "") -> tuple[bool, str, str]:
         """
         Returns:
             (ok, reason, apns_id)
@@ -65,7 +66,13 @@ class APNsProvider:
         if httpx is None:
             return False, "httpx_not_installed", ""
 
-        auth = APNsProvider._build_jwt()
+        config = apns_settings(topic, environment)
+        if not config or not topic:
+            return False, "apns_binding_missing", ""
+        try:
+            auth = APNsProvider._build_jwt(config)
+        except (OSError, ValueError, jwt.exceptions.InvalidKeyError):
+            return False, "apns_key_unavailable", ""
         if not auth:
             return False, "apns_jwt_unavailable", ""
 
@@ -86,18 +93,24 @@ class APNsProvider:
                 "sound": "default",
             }
         }
+        if thread_id: data['aps']['thread-id'] = thread_id
+        if category: data['aps']['category'] = category
+        extra_headers = {}
+        if expiration is not None: extra_headers['apns-expiration'] = str(expiration)
+        if collapse_id: extra_headers['apns-collapse-id'] = collapse_id[:64]
         if payload:
             for k, v in payload.items():
                 if k != "aps":
                     data[k] = v
 
-        url = f"{APNsProvider._base_url()}/3/device/{token}"
+        url = f"{APNsProvider._base_url(config['environment'])}/3/device/{token}"
         try:
             with httpx.Client(http2=True, timeout=10.0) as client:
                 resp = client.post(
                     url,
                     json=data,
                     headers={
+                        **extra_headers,
                         "authorization": f"bearer {auth}",
                         "apns-topic": final_topic,
                         "apns-push-type": "alert",

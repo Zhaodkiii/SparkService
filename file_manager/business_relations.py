@@ -1,4 +1,6 @@
 from django.db.models import Q
+from django.conf import settings
+from .scope import travel_owner
 
 from file_manager.business_access import (
     filter_accessible_relation_specs,
@@ -40,6 +42,13 @@ def bind_files_to_business(user, business_type, business_id, file_ids):
     return len(created)
 
 
+def _visible_files(user):
+    files = ManagedFile.objects.filter(is_deleted=False)
+    if travel_owner(user):
+        return files.filter(user=user)
+    return files.exclude(user__social_identities__bundle_id=settings.TRAVEL_BUNDLE_ID)
+
+
 def files_for_business(user, business_type, business_id):
     """
     返回绑定到某业务实体的附件。
@@ -49,8 +58,7 @@ def files_for_business(user, business_type, business_id):
     if not user_can_access_business(user, business_type, business_id):
         return ManagedFile.objects.none()
     return (
-        ManagedFile.objects.filter(
-            is_deleted=False,
+        _visible_files(user).filter(
             business_relations__business_type=business_type,
             business_relations__business_id=str(business_id or ""),
         )
@@ -64,7 +72,7 @@ def files_for_businesses(user, relation_specs):
     combined = _relation_q(accessible_specs, prefix="business_relations__")
     if combined is None:
         return ManagedFile.objects.none()
-    return ManagedFile.objects.filter(is_deleted=False).filter(combined).distinct()
+    return _visible_files(user).filter(combined).distinct()
 
 
 def relation_fingerprint(user, relation_specs):
@@ -73,7 +81,7 @@ def relation_fingerprint(user, relation_specs):
     if combined is None:
         return []
     return list(
-        ManagedFileBusinessRelation.objects.filter(file__is_deleted=False)
+        ManagedFileBusinessRelation.objects.filter(file__in=_visible_files(user))
         .filter(combined)
         .values_list("file_id", "updated_at")
     )

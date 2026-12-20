@@ -350,6 +350,8 @@ class DeviceSessionService:
                 code=40106,
                 status_code=401,
             ) from None
+        if claims.get("bundle_id") != session.bundle_id or claims.get("device_id") != session.device_id:
+            DeviceSessionService._raise_api(DeviceSessionService.DEVICE_MISMATCH, code=40107)
         return session
 
     @staticmethod
@@ -408,9 +410,12 @@ class DeviceSessionService:
         if token_version and token_version != session.session_version:
             DeviceSessionService._raise_api(DeviceSessionService.DEVICE_SESSION_REVOKED, code=40104)
 
+        if not session.refresh_jti or claims.get("jti") != session.refresh_jti:
+            DeviceSessionService._raise_api(DeviceSessionService.DEVICE_SESSION_REVOKED)
         return user, session, claims
 
     @staticmethod
+    @transaction.atomic
     def rotate_tokens_after_refresh(
         *,
         user,
@@ -419,6 +424,14 @@ class DeviceSessionService:
         bundle_id: str,
         device_id: str,
     ) -> dict[str, Any]:
+        session = AccountDeviceSession.objects.select_for_update().get(pk=session.pk, user=user)
+        DeviceSessionService._validate_session_state(session=session, user=user)
+        try:
+            old_jti = RefreshToken(old_refresh_str).get("jti")
+        except TokenError as exc:
+            raise APIError("token_not_valid", code=40102, status_code=401) from exc
+        if not old_jti or old_jti != session.refresh_jti:
+            DeviceSessionService._raise_api(DeviceSessionService.DEVICE_SESSION_REVOKED)
         DeviceSessionService._blacklist_refresh_jti(session.refresh_jti)
         return DeviceSessionService.issue_tokens_for_session(
             user=user,

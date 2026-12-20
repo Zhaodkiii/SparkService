@@ -38,7 +38,7 @@ class WebPhoneLoginService:
         if not service_id:
             raise APIError(WebPhoneLoginService.WEB_PHONE_LOGIN_MISCONFIGURED, code=50376, status_code=503)
         # Web Service ID 必须映射到移动主身份作用域，否则会形成账号身份孤岛。
-        if IdentityScopeService.resolve(service_id) == service_id:
+        if IdentityScopeService.resolve(service_id) != IdentityScopeService.HEALTH or service_id == IdentityScopeService.HEALTH:
             raise APIError(WebPhoneLoginService.WEB_PHONE_LOGIN_MISCONFIGURED, code=50376, status_code=503)
         return service_id
 

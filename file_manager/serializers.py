@@ -10,6 +10,25 @@ logger = logging.getLogger("file_manager")
 
 
 class ManagedFileRecordSerializer(serializers.ModelSerializer):
+    file_path = serializers.SerializerMethodField()
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        request = self.context.get("request")
+        if (request and "X-Bundle-ID" not in request.headers
+                and data["business_type"] == "chat_attachment"
+                and instance.user_id == request.user.pk
+                and instance.object_key.startswith(f"SparkClient/users/{instance.user_id}/")):
+            from .chat_links import chat_object_key
+            data["object_key"] = chat_object_key(instance)
+        return data
+
+    def get_file_path(self, obj):
+        # Old clients persist this field. Do not rewrite existing object paths.
+        if not obj.object_key.startswith(("SparkClient/users/", "traveldiary/attachments/users/")):
+            return obj.file_path
+        return managed_file_download_url(obj)
+
     business_type = serializers.SerializerMethodField()
     business_id = serializers.SerializerMethodField()
 

@@ -1135,7 +1135,7 @@ class MedicationPlanOptionalDoseFieldsAPITests(APITestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.content)
-        plan = MedicationPlan.objects.get(id=response.json()["data"]["id"])
+        plan = MedicationPlan.objects.get(id=response.json()["data"]["medication_plan"]["id"])
         self.assertEqual(plan.dose_per_time, "")
         self.assertEqual(plan.dose_unit, "")
 
@@ -1192,7 +1192,8 @@ class MedicationPlanOptionalDoseFieldsAPITests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
         body = response.json()["data"]
-        self.assertIsNone(body["medicine_box"])
+        self.assertEqual(body["medication_plan"]["id"], plan.id)
+        self.assertIsNone(body["medication_plan"]["medicine_box"])
         plan.refresh_from_db()
         self.assertIsNone(plan.medicine_box_id)
 

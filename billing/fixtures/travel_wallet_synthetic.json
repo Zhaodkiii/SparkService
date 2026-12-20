@@ -1,0 +1,6 @@
+[
+  {"model":"billing.walletsnapshot","pk":"7937a7ee-cc0c-4484-b000-000000000041",
+   "fields":{"provider_balance":100,"version":1,"sync_state":"stale","fetched_at":null}},
+  {"model":"billing.billingidentity","pk":"7937a7ee-cc0c-4484-b000-000000000041",
+   "fields":{"account":41,"rc_project_id":"39ff8161","rc_app_user_id":"a8607d33-6501-4adc-943c-b45b261f9041","wallet_domain":"sandbox","state":"active","created_at":"2026-12-19T16:20:00Z"}}
+]

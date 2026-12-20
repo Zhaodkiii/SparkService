@@ -1,9 +1,20 @@
 from django.urls import include, path
 
+from backoffice.application_views import ApplicationOverviewView
 from backoffice.blacklist_views import (
     AdminAccessDenyHitListView,
     AdminAccessDenyListCreateView,
     AdminAccessDenyRevokeView,
+)
+from notification_center.views import (
+    AdminNotificationLogDetailView,
+    AdminNotificationLogListView,
+    AdminNotificationCampaignListView,
+    AdminNotificationPreviewView,
+    AdminNotificationSendView,
+    AdminNotificationTemplateDetailView,
+    AdminNotificationTemplateListCreateView,
+    AdminNotificationUserListView,
 )
 from backoffice.views import (
     AdminAITrialActionView,
@@ -37,14 +48,6 @@ from backoffice.views import (
     AdminDeviceListView,
     AdminDeviceRevokeView,
     AdminPermissionListCreateView,
-    AdminNotificationLogDetailView,
-    AdminNotificationLogListView,
-    AdminNotificationCampaignListView,
-    AdminNotificationPreviewView,
-    AdminNotificationSendView,
-    AdminNotificationTemplateDetailView,
-    AdminNotificationTemplateListCreateView,
-    AdminNotificationUserListView,
     AdminRoleDetailView,
     AdminRoleListCreateView,
     AdminRolePermissionAssignView,
@@ -96,9 +99,23 @@ from backoffice.medical_data_views import (
     AdminMedicalDataUserMembersView,
 )
 
+from ai_production.backoffice import ProductionUsersView, ProductionQuotaResetView
+from ai_production.backoffice import ProductionAdminView, ProductionCallsView, ProductionAdjustView, ProductionControlView, ProductionPricingPreviewView, ProductionAuditView
+
 urlpatterns = [
+    path("ai-production/control/", ProductionControlView.as_view()),
+    path("ai-production/users/<int:user_id>/reset/", ProductionQuotaResetView.as_view()),
+    path("ai-production/users/", ProductionUsersView.as_view()),
+    path("ai-production/pricing/preview/", ProductionPricingPreviewView.as_view()),
+    path("ai-production/audit/", ProductionAuditView.as_view()),
+    path("ai-production/calls/", ProductionCallsView.as_view()),
+    path("ai-production/calls/<uuid:call_id>/", ProductionCallsView.as_view()),
+    path("ai-production/calls/<uuid:call_id>/adjustments/", ProductionAdjustView.as_view()),
+    path("ai-production/", ProductionAdminView.as_view()),
+
     path("auth/login/", AdminAuthLoginView.as_view(), name="admin-auth-login"),
     path("auth/profile/", AdminAuthProfileView.as_view(), name="admin-auth-profile"),
+    path("applications/", ApplicationOverviewView.as_view(), name="admin-applications"),
     path("dashboard/overview/", AdminDashboardOverviewView.as_view(), name="admin-dashboard-overview"),
     path("content/", include("content.admin_urls")),
     path("tasks/dashboard/", AdminAsyncTaskDashboardView.as_view(), name="admin-tasks-dashboard"),

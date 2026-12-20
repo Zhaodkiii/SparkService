@@ -45,6 +45,19 @@ export interface TaskManagerStatusResponse {
   host: string;
   worker: { pid: number | null; running: boolean };
   beat: { pid: number | null; running: boolean };
+  preset_processor?: {
+    enabled: boolean;
+    pid: number | null;
+    running: boolean;
+    healthy: boolean;
+    connected: boolean;
+    error: string;
+    queued: number;
+    processing: number;
+    current_job: string | null;
+    current_scope?: 'public' | 'customization' | null;
+    last_seen: number | null;
+  };
   overall_running: boolean;
   overall_healthy?: boolean;
   ping: {

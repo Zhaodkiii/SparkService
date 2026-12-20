@@ -52,7 +52,7 @@
         <a-table-column title="创建时间" width="180">
           <template #default="{ record }">{{ formatDateTime(record.created_at) }}</template>
         </a-table-column>
-        <a-table-column title="操作" width="120">
+        <a-table-column v-if="auth.user?.is_superuser" title="操作" width="120">
           <template #default="{ record }">
             <a-popconfirm v-if="record.is_active" title="确认解除该抑制规则？" @confirm="releaseRow(record.id)">
               <a-button type="link" size="small">解除</a-button>
@@ -66,6 +66,8 @@
 </template>
 
 <script setup lang="ts">
+import { useAuthStore } from '../stores/auth';
+const auth = useAuthStore();
 import { computed, onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import {

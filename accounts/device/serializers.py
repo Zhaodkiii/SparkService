@@ -6,6 +6,7 @@ class DeviceRegisterSerializer(serializers.Serializer):
 
     device_id = serializers.CharField(max_length=255)
     user_id = serializers.IntegerField(required=False, allow_null=True)
+    push_environment = serializers.ChoiceField(choices=("sandbox", "production"), required=False)
     push_token = serializers.CharField(max_length=512, required=False, allow_blank=True, default="")
     notifications_enabled = serializers.BooleanField(required=False, default=False)
     app_version = serializers.CharField(max_length=50, required=False, allow_blank=True, default="")

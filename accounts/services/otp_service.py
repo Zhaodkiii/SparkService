@@ -1,6 +1,7 @@
+from functools import wraps
 import hashlib
 import os
-import random
+import secrets
 import uuid
 import logging
 
@@ -21,18 +22,55 @@ from notification_center.services import NotificationCenterService
 flow_logger = logging.getLogger("accounts.flow")
 
 
+class InvalidChallengeCode(APIError):
+    """Only this error must persist the failed-attempt counter."""
+
+
+def challenge_transaction(func):
+    @wraps(func)
+    def wrapped(*args, **kwargs):
+        with transaction.atomic():
+            try:
+                return func(*args, **kwargs)
+            except InvalidChallengeCode as exc:
+                failure = exc
+        raise failure
+    return wrapped
+
+
 class OTPService:
     OTP_EXPIRATION_MINUTES = int(os.getenv("OTP_EXPIRATION_MINUTES", "5"))
     MAX_ATTEMPTS = int(os.getenv("OTP_MAX_ATTEMPTS", "5"))
     LOCKOUT_MINUTES = int(os.getenv("OTP_LOCKOUT_MINUTES", "10"))
     REQUEST_COOLDOWN_SECONDS = int(os.getenv("OTP_REQUEST_COOLDOWN_SECONDS", "30"))
     @staticmethod
+    def code_matches(otp, code, now):
+        if secrets.compare_digest(OTPService._hash_code(code), otp.code_hash):
+            return True
+        otp.attempts += 1
+        if otp.attempts >= OTPService.MAX_ATTEMPTS:
+            otp.locked_until = now + timedelta(minutes=OTPService.LOCKOUT_MINUTES)
+        otp.save(update_fields=["attempts", "locked_until"])
+        return False
+
+    @staticmethod
+    def require_context(otp, *, bundle_id, device_id, scene):
+        if not bundle_id or otp.bundle_id != bundle_id or otp.device_id != (device_id or ""):
+            raise APIError("OTP context mismatch", code=40044, status_code=400)
+        normalize = NotificationCenterService._normalize_scene_key
+        if not otp.scene or normalize(otp.scene) != normalize(scene):
+            raise APIError("OTP purpose mismatch", code=40047, status_code=400)
+
+    @staticmethod
     def _hash_code(code: str) -> str:
         # Use a simple hash; for real systems use per-tenant salt and strong KDF.
         return hashlib.sha256(code.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def request_email_otp(*, email: str, provider_uid: str, bundle_id: str, device_id: str, ip_address: str, request_id: str, scene: str = "login"):
+    def request_email_otp(
+        *, email: str, provider_uid: str, bundle_id: str, device_id: str, ip_address: str,
+        request_id: str, scene: str = "login", legacy_session_binding: str = "",
+    ):
         flow_logger.info(
             "auth.otp.request.service.begin",
             extra={"action": "auth.otp.request.service", "request_id": request_id, "bundle_id": bundle_id, "device_id": device_id},
@@ -40,7 +78,10 @@ class OTPService:
         now = timezone.now()
         email = email.strip().lower()
 
+        matched = IdentityScopeService.scoped_users(bundle_id).filter(email__iexact=email).values_list("id", flat=True)[:2]
+        user_ids = list(matched)
         AccessControlService.check(
+            user_id=user_ids[0] if len(user_ids) == 1 else None,
             email=email,
             provider=LoginAudit.LoginProvider.EMAIL_OTP,
             bundle_id=bundle_id or "",
@@ -54,6 +95,7 @@ class OTPService:
         recent = (
             EmailOTP.objects.filter(
                 email=email,
+                bundle_id=bundle_id,
                 device_id=device_id or "",
                 used_at__isnull=True,
                 expires_at__gt=now,
@@ -69,12 +111,14 @@ class OTPService:
             raise OTPService._otp_request_rate_limited_error()
 
         otp_id = str(uuid.uuid4())
-        code = f"{random.randint(0, 999999):06d}"
+        code = f"{secrets.randbelow(1000000):06d}"
         code_hash = OTPService._hash_code(code)
         expires_at = now + timedelta(minutes=OTPService.OTP_EXPIRATION_MINUTES)
 
         # Persist before sending to avoid race conditions.
         EmailOTP.objects.create(
+            legacy_session_binding=legacy_session_binding,
+            scene=scene or "login",
             otp_id=otp_id,
             email=email,
             code_hash=code_hash,
@@ -88,6 +132,7 @@ class OTPService:
 
         scene_aliases = {
             "login": "account.auth.login_otp_requested",
+            "account_deactivation": "account.lifecycle.deactivation_requested",
             "registration": "account.auth.registration_otp_requested",
             "identity_bind": "account.auth.identity_bind_otp_requested",
             "identity_change": "account.auth.identity_change_otp_requested",
@@ -245,6 +290,7 @@ class OTPService:
         recent = (
             PhoneOTP.objects.filter(
                 phone_number=normalized_phone,
+                bundle_id=normalized_bundle_id,
                 device_id=normalized_device_id,
                 used_at__isnull=True,
                 expires_at__gt=now,
@@ -262,7 +308,7 @@ class OTPService:
         otp_id = str(uuid.uuid4())
         is_whitelisted = normalized_phone in OTPService._normalized_whitelist_phones()
         fixed_code = (getattr(settings, "OTP_FIXED_WHITELIST_CODE", "989898") or "989898").strip() or "989898"
-        code = fixed_code if is_whitelisted else f"{random.randint(0, 999999):06d}"
+        code = fixed_code if is_whitelisted else f"{secrets.randbelow(1000000):06d}"
         code_hash = OTPService._hash_code(code)
         expires_at = now + timedelta(minutes=OTPService.OTP_EXPIRATION_MINUTES)
 
@@ -403,7 +449,7 @@ class OTPService:
         return {"otp_id": otp_id, "expires_in": int((expires_at - now).total_seconds())}
 
     @staticmethod
-    @transaction.atomic
+    @challenge_transaction
     def verify_email_otp_and_issue_tokens(*, otp_id: str, email: str, code: str, request_id: str, ip_address: str, user_agent: str, bundle_id: str, device_id: str, device_secret: str = ""):
         flow_logger.info(
             "auth.otp.verify.service.begin",
@@ -432,6 +478,7 @@ class OTPService:
             )
             raise APIError("OTP not found", code=40401, status_code=404)
 
+        OTPService.require_context(otp, bundle_id=bundle_id, device_id=device_id, scene="login")
         if otp.used_at is not None:
             flow_logger.warning(
                 "auth.otp.verify.service.failed",
@@ -451,12 +498,7 @@ class OTPService:
             )
             raise APIError("OTP temporarily locked", code=42301, status_code=423)
 
-        expected_hash = OTPService._hash_code(code)
-        if expected_hash != otp.code_hash:
-            otp.attempts += 1
-            if otp.attempts >= OTPService.MAX_ATTEMPTS:
-                otp.locked_until = now + timedelta(minutes=OTPService.LOCKOUT_MINUTES)
-            otp.save(update_fields=["attempts", "locked_until"])
+        if not OTPService.code_matches(otp, code, now):
             LoginAuditService.write_failure(
                 provider=LoginAudit.LoginProvider.EMAIL_OTP,
                 bundle_id=bundle_id or "",
@@ -472,7 +514,7 @@ class OTPService:
                 "auth.otp.verify.service.failed",
                 extra={"action": "auth.otp.verify.service", "request_id": request_id, "otp_id": otp_id, "reason": "invalid_otp"},
             )
-            raise APIError("Invalid OTP", code=40013, status_code=400)
+            raise InvalidChallengeCode("Invalid OTP", code=40013, status_code=400)
 
         otp.used_at = now
         otp.save(update_fields=["used_at"])
@@ -502,7 +544,12 @@ class OTPService:
             else None
         )
         if existing_email is None and device_identity is None:
-            legacy_user = User.objects.filter(email__iexact=email).first()
+            legacy_matches = list(IdentityScopeService.scoped_users(normalized_bundle_id).filter(email__iexact=email)[:2])
+            if len(legacy_matches) > 1:
+                raise APIError("ambiguous_email_identity", code=40962, status_code=409)
+            legacy_user = legacy_matches[0] if legacy_matches else None
+            if legacy_user and (legacy_user.is_staff or legacy_user.is_superuser):
+                raise APIError("ambiguous_email_identity", code=40962, status_code=409)
             if legacy_user is not None:
                 AccessControlService.check(
                     user_id=legacy_user.id,
@@ -549,7 +596,10 @@ class OTPService:
                 "user.register.begin",
                 extra={"action": "user.register", "request_id": request_id, "channel": "email_otp"},
             )
-            new_user = User.objects.create(username=email, email=email)
+            username = email
+            if len(email) > 150 or User.objects.filter(username__iexact=email).exists():
+                username = f"email_{uuid.uuid4().hex}"
+            new_user = User.objects.create(username=username, email=email)
             new_user.set_unusable_password()
             new_user.save(update_fields=["password"])
             flow_logger.info(
@@ -613,7 +663,7 @@ class OTPService:
         )
 
     @staticmethod
-    @transaction.atomic
+    @challenge_transaction
     def verify_phone_otp_and_resolve_account(*, otp_id: str, phone_number: str, code: str, request_id: str, ip_address: str, user_agent: str, bundle_id: str, device_id: str, device_secret: str = "", token_issuer=None, audit_claims=None):
         normalized_bundle_id = (bundle_id or "").strip()
         flow_logger.info(
@@ -643,6 +693,7 @@ class OTPService:
             )
             raise APIError("OTP not found", code=40411, status_code=404)
 
+        OTPService.require_context(otp, bundle_id=bundle_id, device_id=device_id, scene="login")
         if otp.used_at is not None:
             raise APIError("OTP already used", code=40041, status_code=400)
         if otp.expires_at <= now:
@@ -658,12 +709,7 @@ class OTPService:
         normalized_bundle_id = normalized_bundle_id or otp.bundle_id or ""
         identity_scope = IdentityScopeService.resolve(normalized_bundle_id)
 
-        expected_hash = OTPService._hash_code(code)
-        if expected_hash != otp.code_hash:
-            otp.attempts += 1
-            if otp.attempts >= OTPService.MAX_ATTEMPTS:
-                otp.locked_until = now + timedelta(minutes=OTPService.LOCKOUT_MINUTES)
-            otp.save(update_fields=["attempts", "locked_until"])
+        if not OTPService.code_matches(otp, code, now):
             LoginAuditService.write_failure(
                 provider=LoginAudit.LoginProvider.PHONE_OTP,
                 bundle_id=normalized_bundle_id,
@@ -676,7 +722,7 @@ class OTPService:
                 error_message="Invalid OTP",
                 raw_claims={"phone_number": normalized_phone},
             )
-            raise APIError("Invalid OTP", code=40043, status_code=400)
+            raise InvalidChallengeCode("Invalid OTP", code=40043, status_code=400)
 
         otp.used_at = now
         otp.save(update_fields=["used_at"])

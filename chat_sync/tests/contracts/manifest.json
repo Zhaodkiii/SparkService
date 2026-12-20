@@ -76,7 +76,7 @@
     },
     {
       "path": "schemas/block.v1.schema.json",
-      "sha256": "f18fd2cb6f8adfdfa9a7f51317b54a6c521abd866ec0b1a8523e094db1312883"
+      "sha256": "01da2dd3477ca40bd9c1a24f824cf6d1b6cba2b822cb462498b6a34ae0123d20"
     },
     {
       "path": "schemas/event.v1.schema.json",
@@ -108,7 +108,7 @@
     },
     {
       "path": "valid/blocks/tool_result.json",
-      "sha256": "a36bd570f8f827e010d691b03a58c253609d31ab8bef9e752db4d79c60ce487c"
+      "sha256": "6bf15b1f810c83a3008e5b271430e7a7b21efa708bd461384702339e1d2dd5f6"
     },
     {
       "path": "valid/blocks/unknown_kind.json",
