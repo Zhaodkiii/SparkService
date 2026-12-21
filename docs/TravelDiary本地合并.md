@@ -29,7 +29,7 @@
 
 ```bash
 ./scripts/rehearse_merge.sh
-python3 ../../TravelDiary/TravelDiary/scripts/check_merged_client_contract.py
+python3 ../TravelDiaryClient/TravelDiary/scripts/check_merged_client_contract.py
 ```
 
 第一条新建私有临时目录、仅开启 Unix socket，清空传给 Django 的环境，禁止 Python 测试向外连接。执行空库迁移、模型检查、账号及钱包导入和 78 项专项测试，退出时清理本次实例。第二条使用本机 Swift 工具链校验两端公共请求契约。快速检查可使用下列命令，SQLite 跳过 MySQL 专用迁移，不能代替完整演练。
