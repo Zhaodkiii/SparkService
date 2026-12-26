@@ -47,7 +47,12 @@ class ChatSyncNotifier:
         logger.info("chat sync device session invalidated session_id=%s reason=%s", session_id, reason)
 
     @classmethod
-    def notify_user_sync(cls, user_id: int, cursor: str, message_ids: list[str]):
+    def notify_user_sync(
+        cls, user_id: int, cursor: str, message_ids: list[str], *,
+        thread_ids: list[str] | None = None, change: str = "messages",
+    ):
+        # Hints never advance a download cursor. Pull responses are authoritative.
+        thread_ids = thread_ids or []
         channel_layer = get_channel_layer()
         if channel_layer is None:
             logger.warning("chat sync notify skipped channel_layer unavailable user_id=%s", user_id)
@@ -61,6 +66,9 @@ class ChatSyncNotifier:
                     "type": "chat.sync.updated",
                     "cursor": cursor,
                     "message_ids": message_ids,
+                    "thread_ids": thread_ids,
+                    "thread_id": thread_ids[0] if len(thread_ids) == 1 else None,
+                    "change": change,
                 },
             },
         )

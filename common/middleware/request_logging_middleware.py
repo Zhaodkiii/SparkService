@@ -170,7 +170,8 @@ class RequestLoggingMiddleware:
             "/ai-runtime/", "/ai-production/", "/content-sync/", "/preset-sync/", "/font-sync/",
             "/fonts/", "/billing/", "/regions/", "/material-sync/", "/materials/", "/diary-presets/",
             "/print/", "/diary-customizations/", "/support/", "/device/register/", "/api/public/",
-            "/SparkClient/", "/ai/chat/sync/", "/api/v1/medical/", "/auth/", "/otp/", "/deactivation/", "/oss/", "/files/", "/accounts/", "/channel-bindings/",
+            "/SparkClient/", "/ai/chat/sync/", "/api/v1/ai/", "/api/admin/v1/conversations/",
+            "/api/v1/medical/", "/auth/", "/otp/", "/deactivation/", "/oss/", "/files/", "/accounts/", "/channel-bindings/",
             "/credential-references/", "/experience/", "/notification-center/",
         )):
             # These bodies may contain credentials, contacts, signed URLs or private files.

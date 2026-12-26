@@ -52,6 +52,24 @@ class ContextBuilderTests(TestCase):
         self.assertIn("first", contents)
         self.assertEqual(contents[-1], "second")
 
+    @override_settings(CHAT_AI_CONTEXT_HISTORY_LIMIT=3)
+    def test_history_is_bounded_before_tokenization(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        for i in range(4):
+            previous = self._run(f"history-{i}")
+            RunService.claim_mock(run_id=previous.id, expected_generation=i + 1)
+            RunService.finalize_mock(run_id=previous.id, status="completed")
+        run = self._run("now")
+        with CaptureQueriesContext(connection) as queries:
+            context = build_context_for_run(run.id)
+        self.assertIn({"action": "history_window", "limit": 3}, context.trim_trace)
+        self.assertNotIn("history-0", str(context.messages))
+        self.assertIn("history-3", str(context.messages))
+        block_queries = [q for q in queries if "chat_sync_chatmessageblock" in q["sql"].lower()]
+        self.assertEqual(len(block_queries), 2)  # History projection + current user text.
+
     def test_preferences_revision_is_frozen_into_run(self):
         prefs = ChatThreadPreferences.objects.create(thread=self.thread)
         prefs.language = "en"

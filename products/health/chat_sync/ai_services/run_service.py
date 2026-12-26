@@ -24,6 +24,8 @@ from chat_sync.ai_models.run import assert_run_transition
 from chat_sync.ai_runtime.capabilities import CapabilityUnavailable, build_capability_registry
 from chat_sync.contracts import BlockContractError, NODE_ROLE_TIMELINE, decode_block
 from chat_sync.models import ChatMessage, ChatMessageBlock, ChatThread
+from chat_sync.sequence import lock_clock
+from chat_sync.signals import sync_transaction
 from common.exceptions import APIError
 
 logger = logging.getLogger("chat_sync.ai.run_service")
@@ -293,6 +295,7 @@ class RunService:
 
     @classmethod
     def _get_thread_and_lock_locked(cls, *, user_id: int, thread_id: uuid.UUID) -> tuple[ChatThread, ChatThreadRunLock]:
+        lock_clock(user_id)
         thread = (
             ChatThread.objects.select_for_update()
             .filter(id=thread_id, user_id=user_id, is_deleted=False)
@@ -335,7 +338,7 @@ class RunService:
         snapshot["capability_config"] = payload.get("capability_config") or {}
         request_hash = cls._request_hash(snapshot)
 
-        with transaction.atomic():
+        with sync_transaction(user.id):
             existing = (
                 ChatRun.objects.select_for_update()
                 .filter(user_id=user.id, idempotency_key=key)
@@ -460,7 +463,7 @@ class RunService:
 
     @classmethod
     def get_run(cls, *, user_id: int, run_id: uuid.UUID) -> ChatRun:
-        run = ChatRun.objects.filter(id=run_id, user_id=user_id).first()
+        run = ChatRun.objects.filter(id=run_id, user_id=user_id, thread__is_deleted=False).first()
         if run is None:
             raise cls._api_error("chat_run_not_found", 40491, 404)
         return run
@@ -541,6 +544,10 @@ class RunService:
             else ChatMessage.DeliveryState.FAILED
         )
         run.assistant_message.save(update_fields=["delivery_state", "server_updated_at"])
+        changed_at = run.assistant_message.server_updated_at
+        ChatThread.objects.filter(pk=run.thread_id, is_deleted=False).update(
+            server_updated_at=changed_at, updated_at=changed_at, sync_seq=run.assistant_message.sync_seq,
+        )
         cls._append_event_locked(
             run=run,
             event_type="run.done",

@@ -103,6 +103,15 @@ class TaskListCreateAPI(_TaskBaseAPIView):
         since = self._parse_since(request.query_params.get("since", ""))
 
         queryset = self._task_queryset()
+        task_id = request.query_params.get("task_id")
+        if task_id is not None:
+            try:
+                parsed_task_id = int(task_id)
+                if not 0 < parsed_task_id < 2**63:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return error_response(msg="invalid_task_id", status_code=status.HTTP_400_BAD_REQUEST)
+            queryset = queryset.filter(pk=parsed_task_id)
         if member_id:
             parsed_member_id = self._parse_member_id(member_id)
             if parsed_member_id is None:

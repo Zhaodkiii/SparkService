@@ -6,8 +6,8 @@ for binary in mysqld mysql mysqladmin; do command -v "$binary" >/dev/null; done
 test -x .venv/bin/python
 mode=${1:---smoke}
 case "$mode" in
-    --smoke|--upgrade) ;;
-    *) echo "Usage: $0 [--smoke|--upgrade]" >&2; exit 2 ;;
+    --smoke|--upgrade|--chat-bench) ;;
+    *) echo "Usage: $0 [--smoke|--upgrade|--chat-bench]" >&2; exit 2 ;;
 esac
 root=$PWD
 .venv/bin/python -B scripts/check_architecture.py
@@ -54,6 +54,10 @@ offline_python() {
 manage() {
     offline_python manage.py "$@"
 }
+if [[ "$mode" == "--chat-bench" ]]; then
+    offline_python -m scripts.benchmark_chat_sync
+    exit 0
+fi
 if [[ "$mode" == "--upgrade" ]]; then
     # Only the historical Python sources are needed. Never copy secrets or run the previous deployment.
     mkdir "$work/original"

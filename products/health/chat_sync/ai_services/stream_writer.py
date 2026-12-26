@@ -11,6 +11,7 @@ from chat_sync.ai_models import ChatRun, ChatThreadRunLock, ChatUsageRecord, Run
 from chat_sync.ai_services.run_service import RunService
 from chat_sync.contracts import KIND_DEEP_THOUGHT, KIND_TEXT, NODE_ROLE_TIMELINE, deep_thought_payload, payload_text, text_payload
 from chat_sync.models import ChatMessageBlock
+from chat_sync.sequence import lock_clock
 
 
 class RunLeaseLost(RuntimeError):
@@ -323,6 +324,7 @@ class StreamWriter:
     ):
         usage = dict(usage or {})
         with transaction.atomic():
+            lock_clock(ChatRun.objects.values_list("user_id", flat=True).get(pk=run_id))
             run = ChatRun.objects.select_for_update().select_related("assistant_message").get(pk=run_id)
             if run.is_terminal:
                 return run

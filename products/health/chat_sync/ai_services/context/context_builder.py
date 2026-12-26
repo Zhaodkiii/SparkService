@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from django.conf import settings
+from django.db.models import OuterRef, Subquery
 from django.utils import timezone
 
 from chat_sync.ai_models import ChatRun, ChatThreadPreferences, ChatTurnContextSnapshot
@@ -23,6 +24,7 @@ from chat_sync.ai_services.effective_tool_manifest_service import (
     feature_flags_from_settings,
 )
 from chat_sync.contracts import payload_text
+from chat_sync.models import ChatMessageBlock
 
 
 class ContextBuildError(Exception):
@@ -100,14 +102,24 @@ def build_context_for_run(run_id) -> UnifiedChatContext:
         rows = rows.filter(created_at__lte=parent.created_at)
         if parent.role == "user":
             rows = rows.exclude(pk=parent.pk)
-    rows = rows.exclude(pk=run.user_message_id).order_by("created_at", "id")
+    if run.thread.cleared_through:
+        rows = rows.filter(created_at__gt=run.thread.cleared_through)
+    # Fetch the first text block for each recent message in one indexed SQL
+    # statement. The preselection cap also bounds tokenizer and summary work.
+    first_text = ChatMessageBlock.objects.filter(
+        message_id=OuterRef("pk"), kind="text", status__in=["ready", "streaming"],
+    ).order_by("order_key", "created_at", "id").values("payload")[:1]
+    limit = max(1, int(getattr(settings, "CHAT_AI_CONTEXT_HISTORY_LIMIT", 512)))
+    candidates = list(
+        rows.exclude(pk=run.user_message_id).order_by("-created_at", "-id")
+        .annotate(text_payload=Subquery(first_text))
+        .values("id", "role", "text_payload")[:limit + 1]
+    )
     history: list[dict[str, Any]] = []
-    selected_ids: list[int] = []
-    for message in rows:
-        block = message.blocks.filter(kind="text", status__in=["ready", "streaming"]).order_by("order_key", "created_at").first()
-        text = payload_text(block.payload) if block else ""
+    for message in reversed(candidates[:limit]):
+        text = payload_text(message["text_payload"]) if message["text_payload"] else ""
         if text:
-            history.append({"id": message.id, "role": message.role, "content": text})
+            history.append({"id": message["id"], "role": message["role"], "content": text})
     current_block = run.user_message.blocks.filter(kind="text").order_by("order_key", "created_at").first()
     current_text = payload_text(current_block.payload) if current_block else str((run.request_snapshot or {}).get("content") or "")
 
@@ -161,6 +173,8 @@ def build_context_for_run(run_id) -> UnifiedChatContext:
     canonical = {"prompt_version": PROMPT_VERSION, "capability": capability.key, "capability_manifest_hash": capability.manifest_hash, "run_id": str(run.id), "messages": messages, "source_ids": [item.source_id for item in source_rows], "source_hashes": [item.content_hash for item in source_rows], "selected_ids": selected_ids, "budget": report, "tool_manifest": tool_manifest}
     context_hash = hashlib.sha256(json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
     trim_trace = tuple(list(selected.trim_trace) + ([summary_trace] if summary_trace else []))
+    if len(candidates) > limit:
+        trim_trace += ({"action": "history_window", "limit": limit},)
     _persist_snapshot(
         run,
         prefs,

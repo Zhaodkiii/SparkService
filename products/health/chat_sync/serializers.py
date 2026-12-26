@@ -67,6 +67,9 @@ class ChatRemoteMessageBlockUpdateSerializer(serializers.Serializer):
     block = serializers.JSONField()
 
     def validate_block(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("invalid_block")
+        serializers.UUIDField().run_validation(value.get("id"))
         try:
             decode_block(value or {})
         except BlockContractError as exc:
@@ -85,3 +88,8 @@ class ChatThreadPushRequestSerializer(serializers.Serializer):
 
 class ChatThreadDeleteRequestSerializer(serializers.Serializer):
     thread_ids = serializers.ListField(child=serializers.UUIDField(), allow_empty=False)
+
+
+class ChatClearRequestSerializer(serializers.Serializer):
+    thread_id = serializers.UUIDField()
+    through = serializers.DateTimeField()

@@ -1,129 +1,32 @@
-import json
 import logging
 import uuid
-import base64
-from datetime import datetime, timezone
 from io import BytesIO
 
-from django.db import transaction
-from django.db.models import Max, Q
-from django.utils.dateparse import parse_datetime
+from django.db.models import F, Max, Prefetch, Q
 from rest_framework.parsers import FormParser, JSONParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
-from chat_sync.events import ChatSyncNotifier
 from chat_sync.ai_models.event import ChatUsageRecord
 from chat_sync.ai_models.run import TERMINAL_RUN_STATUSES
 from chat_sync.contracts import BlockContractError, decode_block
-from chat_sync.models import ChatMessage, ChatMessageBlock, ChatThread
+from chat_sync.models import ChatMessage, ChatMessageBlock, ChatRun, ChatThread
 from chat_sync.serializers import (
+    ChatClearRequestSerializer,
     ChatPushRequestSerializer,
     ChatThreadDeleteRequestSerializer,
     ChatThreadPushRequestSerializer,
 )
+from chat_sync.sync_reads import history_requested, read_page
+from chat_sync.sync_writes import clear_messages, delete_threads, push_messages, push_threads
 from common.exceptions import APIError
 from common.response import success_response
 
 logger = logging.getLogger("chat_sync.sync")
 
 
-def _json_for_log(obj) -> str:
-    """将请求/响应体序列化为单行 JSON，便于检索；UUID、datetime 等用 default=str。"""
-    return json.dumps(obj, ensure_ascii=False, default=str, separators=(",", ":"))
-
-
-def _encode_cursor(*, dt: datetime, tie_breaker: str) -> str:
-    """
-    统一游标编码（v2）：
-    - ts: server_updated_at 的 ISO8601（UTC）
-    - id: 同一时间戳内的稳定二级排序键（thread.id 或 message.id）
-    """
-    payload = {"ts": dt.astimezone(timezone.utc).isoformat(), "id": tie_breaker}
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    token = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
-    return f"v2:{token}"
-
-
-def _decode_cursor(cursor: str | None) -> tuple[datetime | None, str | None]:
-    """
-    统一游标解码：
-    - 新版：v2:<base64(json)>
-    - 兜底：旧版纯时间戳字符串（无 tie-breaker）
-    """
-    if cursor is None or cursor == "":
-        return None, None
-
-    if cursor.startswith("v2:"):
-        token = cursor[3:]
-        try:
-            padding = "=" * (-len(token) % 4)
-            raw = base64.urlsafe_b64decode((token + padding).encode("ascii"))
-            payload = json.loads(raw.decode("utf-8"))
-            ts = payload.get("ts")
-            tie = payload.get("id")
-            dt = _normalize_cursor(ts)
-            if dt is None:
-                return None, None
-            return dt, str(tie) if tie is not None else None
-        except Exception:
-            return None, None
-
-    # 兼容旧 cursor，仅包含时间戳。
-    return _normalize_cursor(cursor), None
-
-
-def _normalize_cursor(cursor: str | None) -> datetime | None:
-    if cursor is None or cursor == "":
-        return None
-
-    as_datetime = parse_datetime(cursor)
-    if as_datetime is not None:
-        if as_datetime.tzinfo is None:
-            return as_datetime.replace(tzinfo=timezone.utc)
-        return as_datetime
-
-    try:
-        value = float(cursor)
-        if value > 10_000_000_000:
-            value = value / 1000
-        return datetime.fromtimestamp(value, tz=timezone.utc)
-    except Exception:
-        return None
-
-
-def _extract_image_delivery_mode_from_attachments(attachments: list) -> str | None:
-    for item in attachments:
-        if isinstance(item, dict) is False:
-            continue
-        if item.get("type") not in ("image_url", "image"):
-            continue
-        raw = item.get("imageDeliveryModeRaw")
-        if isinstance(raw, str):
-            trimmed = raw.strip()
-            if trimmed:
-                return trimmed
-    return None
-
-
-def _to_message_push_ack(message: ChatMessage) -> dict:
-    return {
-        "client_message_id": str(message.client_message_id),
-        "server_message_id": message.server_message_id,
-        "server_updated_at": message.server_updated_at.isoformat(),
-    }
-
-
-def _to_block_push_ack(message: ChatMessage, block_id) -> dict:
-    return {
-        "client_message_id": str(message.client_message_id),
-        "block_id": str(block_id),
-        "server_updated_at": message.server_updated_at.isoformat(),
-    }
-
-
 def _to_payload(message: ChatMessage) -> dict:
-    metadata = message.metadata or {}
+    metadata = {} if message.tombstone else (message.metadata or {})
     return {
         "thread_id": str(message.thread_id),
         "role": message.role,
@@ -133,13 +36,14 @@ def _to_payload(message: ChatMessage) -> dict:
         "delivery_state": message.delivery_state,
         "created_at": message.created_at.isoformat(),
         "server_updated_at": message.server_updated_at.isoformat(),
+        "sync_seq": message.sync_seq,
         "tombstone": message.tombstone,
         "attachments": metadata.get("attachments") or [],
         # Invalid legacy rows are intentionally not migrated or reshaped. They
         # are omitted from the wire response so one stale block cannot turn the
         # whole history request into HTTP 500; all newly written blocks are
         # rejected before persistence and remain strictly iOS-compatible.
-        "blocks": [item for block in message.blocks.all() if (item := _block_to_payload(block)) is not None],
+        "blocks": [] if message.tombstone else [item for block in message.blocks.all() if (item := _block_to_payload(block)) is not None],
         "reasoning_content": metadata.get("reasoning_content"),
         "reasoning_duration_ms": metadata.get("reasoning_duration_ms"),
         "reasoning_expanded": metadata.get("reasoning_expanded"),
@@ -242,112 +146,6 @@ def _block_to_payload(block: ChatMessageBlock) -> dict | None:
     }
 
 
-def _block_value(raw: dict, snake: str, camel: str | None = None, default=None):
-    if snake in raw:
-        return raw.get(snake)
-    if camel is not None and camel in raw:
-        return raw.get(camel)
-    return default
-
-
-def _block_datetime(raw: dict, key: str, fallback: datetime) -> datetime:
-    value = _block_value(raw, key, _snake_to_camel(key))
-    if isinstance(value, datetime):
-        return value
-    if isinstance(value, str):
-        parsed = parse_datetime(value)
-        if parsed is not None:
-            if parsed.tzinfo is None:
-                return parsed.replace(tzinfo=timezone.utc)
-            return parsed
-    return fallback
-
-
-def _snake_to_camel(value: str) -> str:
-    head, *tail = value.split("_")
-    return head + "".join(part[:1].upper() + part[1:] for part in tail)
-
-
-def _upsert_message_blocks(*, user, thread: ChatThread, message: ChatMessage, blocks: list[dict], delete_missing: bool = True) -> None:
-    incoming_ids = set()
-    for raw in blocks:
-        block_id = _block_value(raw, "id")
-        if block_id is None:
-            continue
-        incoming_ids.add(block_id)
-        local_revision = int(_block_value(raw, "revision", default=0) or 0)
-        existing = ChatMessageBlock.objects.filter(user=user, id=block_id).first()
-        if existing is not None and existing.revision > local_revision:
-            continue
-        incoming_status = _block_value(raw, "status", default=ChatMessageBlock.Status.READY) or ChatMessageBlock.Status.READY
-        if existing is not None and existing.status == ChatMessageBlock.Status.READY and incoming_status == ChatMessageBlock.Status.PENDING:
-            continue
-        raw_kind = _block_value(raw, "kind")
-        raw_node_role = _block_value(raw, "node_role", "nodeRole")
-        raw_payload = _block_value(raw, "payload") or {}
-        try:
-            canonical = decode_block({"kind": raw_kind, "node_role": raw_node_role, "payload": raw_payload, "anchor": _block_value(raw, "anchor")})
-        except BlockContractError as exc:
-            raise APIError(
-                msg=exc.code,
-                code=40022,
-                status_code=400,
-                details={"block_id": block_id, "block_index": exc.block_index},
-            ) from exc
-        kind = canonical.kind
-        node_role = canonical.node_role
-        payload = canonical.payload
-
-        defaults = {
-            "user": user,
-            "thread": thread,
-            "message": message,
-            "kind": kind,
-            "status": incoming_status,
-            "revision": local_revision,
-            "order_key": _block_value(raw, "order_key", "orderKey"),
-            "tool_call_id": _block_value(raw, "tool_call_id", "toolCallId") or "",
-            "parent_tool_call_id": _block_value(raw, "parent_tool_call_id", "parentToolCallID") or "",
-            "parent_block_id": _block_value(raw, "parent_block_id", "parentBlockID"),
-            "node_role": node_role,
-            "anchor": _block_value(raw, "anchor"),
-            "payload": payload,
-            "created_at": _block_datetime(raw, "created_at", message.created_at),
-            "updated_at": _block_datetime(raw, "updated_at", message.created_at),
-        }
-        ChatMessageBlock.objects.update_or_create(
-            user=user,
-            id=block_id,
-            defaults=defaults,
-        )
-    if delete_missing:
-        ChatMessageBlock.objects.filter(user=user, message=message).exclude(id__in=incoming_ids).delete()
-
-
-def _upsert_message_block_update(*, user, thread_id, client_message_id, block: dict) -> ChatMessage:
-    thread = ChatThread.objects.filter(user=user, id=thread_id, is_deleted=False).first()
-    if thread is None:
-        raise APIError(
-            msg="thread_not_found",
-            code=40401,
-            status_code=404,
-            details={"thread_id": str(thread_id)},
-        )
-    message = ChatMessage.objects.filter(user=user, client_message_id=client_message_id, thread=thread).first()
-    if message is None:
-        raise APIError(
-            msg="message_not_found",
-            code=40402,
-            status_code=404,
-            details={"client_message_id": str(client_message_id)},
-        )
-    _upsert_message_blocks(user=user, thread=thread, message=message, blocks=[block], delete_missing=False)
-    message.save(update_fields=["server_updated_at"])
-    thread.updated_at = datetime.now(tz=timezone.utc)
-    thread.save(update_fields=["updated_at", "server_updated_at"])
-    return message
-
-
 def _to_thread_payload(thread: ChatThread) -> dict:
     return {
         "thread_id": str(thread.id),
@@ -368,10 +166,20 @@ def _to_thread_payload(thread: ChatThread) -> dict:
         "patient_id": str(thread.patient_id) if thread.patient_id else None,
         "member_id": thread.member_id,
         "is_deleted": thread.is_deleted,
+        "cleared_through": thread.cleared_through.isoformat() if thread.cleared_through else None,
         "deleted_at": thread.deleted_at.isoformat() if thread.deleted_at else None,
         "updated_at": thread.updated_at.isoformat(),
         "server_updated_at": thread.server_updated_at.isoformat(),
+        "sync_seq": thread.sync_seq,
     }
+
+
+def _message_payloads(user, page):
+    from file_manager.chat_links import refresh_chat_downloads
+
+    payload = [_to_payload(item) for item in page]
+    refresh_chat_downloads(user, payload)
+    return payload
 
 
 class ChatPushFormParser(FormParser):
@@ -399,13 +207,6 @@ class ChatSyncPushView(APIView):
         messages_payload = serializer.validated_data["messages"]
         block_updates_payload = serializer.validated_data["block_updates"]
         logger.info(
-            "chat push payload request_id=%s user_id=%s content_type=%s body=%s",
-            request_id,
-            getattr(request.user, "id", "-"),
-            request.content_type,
-            _json_for_log(serializer.validated_data),
-        )
-        logger.info(
             "chat push start request_id=%s user_id=%s messages=%s block_updates=%s content_type=%s",
             request_id,
             getattr(request.user, "id", "-"),
@@ -421,144 +222,9 @@ class ChatSyncPushView(APIView):
                 code=0,
             )
 
-        accepted_messages = []
-        accepted_block_updates = []
-        with transaction.atomic():
-            for payload in messages_payload:
-                thread, _ = ChatThread.objects.get_or_create(
-                    id=payload["thread_id"],
-                    defaults={
-                        "user": request.user,
-                        "title": "New Chat",
-                        "scenario": ChatThread.Scenario.CHAT,
-                        "current_model_name": (payload.get("thread_current_model_name") or "").strip(),
-                        "top_p": payload.get("thread_top_p") if payload.get("thread_top_p") is not None else 1.0,
-                        "max_messages": payload.get("thread_max_messages") if payload.get("thread_max_messages") is not None else 20,
-                        "role_prompt": payload.get("thread_system_prompt") if payload.get("thread_system_prompt") is not None else (payload.get("thread_role_prompt") or ""),
-                    },
-                )
-                if thread.user_id != request.user.id:
-                    raise APIError(
-                        msg="thread_id_conflict",
-                        code=40901,
-                        status_code=409,
-                        details={"thread_id": str(payload["thread_id"])},
-                    )
-
-                # 客户端若在已软删线程继续发送，默认视为“恢复线程”。
-                if thread.is_deleted:
-                    thread.is_deleted = False
-                    thread.deleted_at = None
-
-                server_message_id = payload.get("server_message_id")
-                if server_message_id is None or server_message_id == "":
-                    server_message_id = str(uuid.uuid4())
-
-                metadata = {
-                    "attachments": payload.get("attachments") or [],
-                    "reasoning_content": payload.get("reasoning_content"),
-                    "reasoning_duration_ms": payload.get("reasoning_duration_ms"),
-                    "reasoning_expanded": payload.get("reasoning_expanded"),
-                    "reasoning_visibility": payload.get("reasoning_visibility"),
-                }
-                attachment_mode = _extract_image_delivery_mode_from_attachments(metadata["attachments"])
-                if attachment_mode:
-                    thread.image_delivery_mode = attachment_mode
-                thread_model_name = (payload.get("thread_current_model_name") or "").strip()
-                if thread_model_name:
-                    thread.current_model_name = thread_model_name
-                if payload.get("thread_temperature") is not None:
-                    thread.temperature = float(payload["thread_temperature"])
-                if payload.get("thread_top_p") is not None:
-                    thread.top_p = float(payload["thread_top_p"])
-                if payload.get("thread_max_tokens") is not None:
-                    thread.max_tokens = int(payload["thread_max_tokens"])
-                if payload.get("thread_max_messages") is not None:
-                    thread.max_messages = max(int(payload["thread_max_messages"]), 1)
-                thread_system_prompt = payload.get("thread_system_prompt")
-                thread_role_prompt = payload.get("thread_role_prompt")
-                if thread_system_prompt is not None or thread_role_prompt is not None:
-                    thread.system_prompt = thread_system_prompt if thread_system_prompt is not None else thread_role_prompt
-
-                defaults = {
-                    "thread": thread,
-                    "user": request.user,
-                    "role": payload["role"],
-                    "model_name": (payload.get("model_name") or "").strip(),
-                    "server_message_id": server_message_id,
-                    "delivery_state": _normalize_delivery_state(payload["delivery_state"]),
-                    "created_at": payload["created_at"],
-                    "tombstone": payload.get("tombstone", False),
-                    "metadata": metadata,
-                }
-
-                message, created = ChatMessage.objects.get_or_create(
-                    user=request.user,
-                    client_message_id=payload["client_message_id"],
-                    defaults=defaults,
-                )
-
-                if not created:
-                    message.thread = thread
-                    message.role = payload["role"]
-                    message.model_name = (payload.get("model_name") or "").strip()
-                    if payload.get("server_message_id"):
-                        message.server_message_id = payload["server_message_id"]
-                    message.delivery_state = _normalize_delivery_state(payload["delivery_state"])
-                    message.created_at = payload["created_at"]
-                    message.tombstone = payload.get("tombstone", False)
-                    message.metadata = metadata
-                    message.save(
-                        update_fields=[
-                            "thread",
-                            "role",
-                            "model_name",
-                            "server_message_id",
-                            "delivery_state",
-                            "created_at",
-                            "tombstone",
-                            "metadata",
-                            "server_updated_at",
-                        ]
-                    )
-
-                _upsert_message_blocks(
-                    user=request.user,
-                    thread=thread,
-                    message=message,
-                    blocks=payload.get("blocks") or [],
-                )
-
-                thread.updated_at = datetime.now(tz=timezone.utc)
-                thread.save(
-                    update_fields=[
-                        "updated_at",
-                        "server_updated_at",
-                        "is_deleted",
-                        "deleted_at",
-                        "image_delivery_mode",
-                        "current_model_name",
-                        "temperature",
-                        "top_p",
-                        "max_tokens",
-                        "max_messages",
-                        "role_prompt",
-                    ]
-                )
-                accepted_messages.append(_to_message_push_ack(message))
-
-            for payload in block_updates_payload:
-                block = payload["block"]
-                block_id = block.get("id")
-                message = _upsert_message_block_update(
-                    user=request.user,
-                    thread_id=payload["thread_id"],
-                    client_message_id=payload["client_message_id"],
-                    block=block,
-                )
-                if block_id is not None:
-                    accepted_block_updates.append(_to_block_push_ack(message, block_id))
-
+        accepted_messages, accepted_block_updates = push_messages(
+            request.user, messages_payload, block_updates_payload
+        )
         logger.info(
             "chat push success request_id=%s user_id=%s accepted_messages=%s accepted_block_updates=%s",
             request_id,
@@ -632,87 +298,7 @@ class ChatSyncThreadPushView(APIView):
         serializer = ChatThreadPushRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         threads_payload = serializer.validated_data["threads"]
-        logger.info(
-            "chat thread-push start request_id=%s user_id=%s threads=%s body=%s",
-            request_id,
-            getattr(request.user, "id", "-"),
-            len(threads_payload),
-            _json_for_log(serializer.validated_data),
-        )
-        if not threads_payload:
-            logger.info("chat thread-push skipped(empty) request_id=%s", request_id)
-            return success_response({"threads": []}, msg="ok", code=0)
-
-        result = []
-        with transaction.atomic():
-            for payload in threads_payload:
-                thread, _ = ChatThread.objects.get_or_create(
-                    id=payload["thread_id"],
-                    defaults={
-                        "user": request.user,
-                        "title": payload.get("title") or "New Chat",
-                        "scenario": payload.get("scenario") or ChatThread.Scenario.CHAT,
-                    },
-                )
-                if thread.user_id != request.user.id:
-                    raise APIError(
-                        msg="thread_id_conflict",
-                        code=40901,
-                        status_code=409,
-                        details={"thread_id": str(payload["thread_id"])},
-                    )
-
-                thread.title = payload.get("title") or thread.title or "New Chat"
-                thread.scenario = payload.get("scenario") or ChatThread.Scenario.CHAT
-                thread.patient_id = payload.get("patient_id")
-                thread.member_id = payload.get("member_id")
-                thread.is_deleted = payload.get("is_deleted", False)
-                thread.deleted_at = payload.get("deleted_at")
-                thread.image_delivery_mode = payload.get("image_delivery_mode") or None
-                thread.icon_name = (payload.get("icon_name") or "").strip()
-                thread.icon_color_name = (payload.get("icon_color_name") or "").strip()
-                if payload.get("is_pinned") is not None:
-                    thread.is_pinned = bool(payload["is_pinned"])
-                    thread.pinned_at = payload.get("pinned_at") if thread.is_pinned else None
-                thread.current_model_name = (payload.get("current_model_name") or "").strip()
-                if payload.get("temperature") is not None:
-                    thread.temperature = float(payload["temperature"])
-                if payload.get("top_p") is not None:
-                    thread.top_p = float(payload["top_p"])
-                if payload.get("max_tokens") is not None:
-                    thread.max_tokens = int(payload["max_tokens"])
-                if payload.get("max_messages") is not None:
-                    thread.max_messages = max(int(payload["max_messages"]), 1)
-                system_prompt = payload.get("system_prompt")
-                role_prompt = payload.get("role_prompt")
-                if system_prompt is not None or role_prompt is not None:
-                    thread.system_prompt = system_prompt if system_prompt is not None else role_prompt
-                thread.updated_at = datetime.now(tz=timezone.utc)
-                thread.save(
-                    update_fields=[
-                        "title",
-                        "scenario",
-                        "patient_id",
-                        "member_id",
-                        "is_deleted",
-                        "deleted_at",
-                        "image_delivery_mode",
-                        "icon_name",
-                        "icon_color_name",
-                        "is_pinned",
-                        "pinned_at",
-                        "current_model_name",
-                        "temperature",
-                        "top_p",
-                        "max_tokens",
-                        "max_messages",
-                        "role_prompt",
-                        "updated_at",
-                        "server_updated_at",
-                    ]
-                )
-                result.append(_to_thread_payload(thread))
-
+        result = [_to_thread_payload(t) for t in push_threads(request.user, threads_payload)]
         logger.info(
             "chat thread-push success request_id=%s user_id=%s accepted=%s",
             request_id,
@@ -730,7 +316,6 @@ class ChatSyncThreadPullView(APIView):
     def get(self, request):
         request_id = request.headers.get("X-Request-ID", "-")
         cursor = request.query_params.get("cursor")
-        cursor_dt, cursor_tie = _decode_cursor(cursor)
         limit = _normalize_limit(request.query_params.get("limit"), default=100, max_value=200)
         logger.info(
             "chat thread-pull start request_id=%s user_id=%s cursor=%s limit=%s",
@@ -741,34 +326,8 @@ class ChatSyncThreadPullView(APIView):
         )
 
         queryset = ChatThread.objects.filter(user=request.user)
-        if cursor_dt is not None and cursor_tie is not None:
-            queryset = queryset.filter(
-                Q(server_updated_at__gt=cursor_dt) | Q(server_updated_at=cursor_dt, id__gt=cursor_tie)
-            )
-        elif cursor_dt is not None:
-            queryset = queryset.filter(server_updated_at__gt=cursor_dt)
-
-        threads = list(queryset.order_by("server_updated_at", "id")[: limit + 1])
-        has_more = len(threads) > limit
-        page = threads[:limit]
-        last = page[-1] if page else None
-        payload = [_to_thread_payload(item) for item in page]
-        next_cursor = (
-            _encode_cursor(dt=last.server_updated_at, tie_breaker=str(last.id))
-            if last is not None
-            else cursor
-        )
-
-        logger.info(
-            "chat thread-pull success request_id=%s user_id=%s input_cursor=%s next_cursor=%s count=%s has_more=%s",
-            request_id,
-            request.user.id,
-            cursor,
-            next_cursor,
-            len(page),
-            has_more,
-        )
-        return success_response({"cursor": next_cursor, "threads": payload, "has_more": has_more}, msg="ok", code=0)
+        page, meta = read_page(queryset, request.query_params, limit, owner=request.user.pk, scope="threads")
+        return success_response({**meta, "threads": [_to_thread_payload(t) for t in page]}, msg="ok", code=0)
 
 
 class ChatSyncThreadDeleteView(APIView):
@@ -782,47 +341,25 @@ class ChatSyncThreadDeleteView(APIView):
         serializer.is_valid(raise_exception=True)
 
         requested_ids = serializer.validated_data["thread_ids"]
+        deleted = delete_threads(request.user, requested_ids)
         logger.info(
-            "chat thread-delete payload request_id=%s user_id=%s body=%s",
-            request_id,
-            request.user.id,
-            _json_for_log(serializer.validated_data),
+            "chat thread-delete success request_id=%s user_id=%s requested=%s accepted=%s",
+            request_id, request.user.id, len(requested_ids), len(deleted),
         )
-        now = datetime.now(tz=timezone.utc)
+        return success_response({"thread_ids": deleted}, msg="ok", code=0)
 
-        queryset = ChatThread.objects.filter(user=request.user, id__in=requested_ids)
-        rows = list(queryset)
-        if not rows:
-            return success_response({"thread_ids": []}, msg="ok", code=0)
 
-        changed_ids = []
-        with transaction.atomic():
-            for thread in rows:
-                if thread.is_deleted:
-                    continue
-                thread.is_deleted = True
-                thread.deleted_at = now
-                thread.updated_at = now
-                thread.save(update_fields=["is_deleted", "deleted_at", "updated_at", "server_updated_at"])
-                changed_ids.append(thread.id)
+class ChatSyncClearView(APIView):
+    permission_classes = [IsAuthenticated]
 
-        if changed_ids:
-            latest = ChatThread.objects.filter(user=request.user, id__in=changed_ids).aggregate(m=Max("server_updated_at"))["m"]
-            if latest is not None:
-                ChatSyncNotifier.notify_user_sync(
-                    user_id=request.user.id,
-                    cursor=latest.isoformat(),
-                    message_ids=[],
-                )
-
-        logger.info(
-            "chat thread-delete success request_id=%s user_id=%s requested=%s changed=%s",
-            request_id,
-            request.user.id,
-            len(requested_ids),
-            len(changed_ids),
-        )
-        return success_response({"thread_ids": [str(i) for i in changed_ids]}, msg="ok", code=0)
+    def post(self, request):
+        serializer = ChatClearRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        tid = serializer.validated_data["thread_id"]
+        cutoff, count = clear_messages(request.user, tid, serializer.validated_data["through"])
+        return success_response({
+            "thread_id": str(tid), "through": cutoff.isoformat(), "cleared_count": count,
+        }, msg="ok", code=0)
 
 
 class ChatSyncPullView(APIView):
@@ -831,7 +368,6 @@ class ChatSyncPullView(APIView):
     def get(self, request):
         request_id = request.headers.get("X-Request-ID", "-")
         cursor = request.query_params.get("cursor")
-        cursor_dt, cursor_tie = _decode_cursor(cursor)
         limit = _normalize_limit(request.query_params.get("limit"), default=200, max_value=200)
         thread_id_raw = request.query_params.get("thread_id")
         logger.info(
@@ -843,55 +379,38 @@ class ChatSyncPullView(APIView):
             thread_id_raw,
         )
 
-        queryset = ChatMessage.objects.filter(user=request.user, thread__is_deleted=False).prefetch_related("blocks", "ai_assistant_runs__usage")
+        # Never load the full JSON request snapshot for a timeline projection.
+        summaries = ChatRun.objects.select_related("usage").only(
+            "assistant_message_id", "status", "started_at", "finished_at",
+            "usage__model", "usage__prompt_tokens", "usage__completion_tokens",
+            "usage__reasoning_tokens", "usage__model_calls", "usage__tool_calls",
+        )
+        queryset = ChatMessage.objects.filter(user=request.user, thread__is_deleted=False).prefetch_related(
+            "blocks", Prefetch("ai_assistant_runs", queryset=summaries),
+        )
 
+        compact = history_requested(request.query_params) or request.query_params.get("compact") == "1"
         if thread_id_raw:
             try:
                 thread_uuid = uuid.UUID(thread_id_raw)
             except ValueError as exc:
                 raise APIError(msg="invalid_thread_id", code=40032, status_code=400) from exc
-            if not ChatThread.objects.filter(id=thread_uuid, user=request.user, is_deleted=False).exists():
+            thread = ChatThread.objects.only("cleared_through").filter(
+                id=thread_uuid, user=request.user, is_deleted=False,
+            ).first()
+            if thread is None:
                 raise APIError(msg="thread_not_found", code=40401, status_code=404)
             queryset = queryset.filter(thread_id=thread_uuid)
-
-        if cursor_dt is not None and cursor_tie is not None:
+            if compact and thread.cleared_through:
+                queryset = queryset.filter(created_at__gt=thread.cleared_through)
+        elif compact:
             queryset = queryset.filter(
-                Q(server_updated_at__gt=cursor_dt) | Q(server_updated_at=cursor_dt, id__gt=cursor_tie)
+                Q(thread__cleared_through__isnull=True) | Q(created_at__gt=F("thread__cleared_through"))
             )
-        elif cursor_dt is not None:
-            queryset = queryset.filter(server_updated_at__gt=cursor_dt)
 
-        messages = list(queryset.order_by("server_updated_at", "id")[: limit + 1])
-        has_more = len(messages) > limit
-        page = messages[:limit]
-        last = page[-1] if page else None
-        from file_manager.chat_links import refresh_chat_downloads
-
-        payload = [_to_payload(item) for item in page]
-        refresh_chat_downloads(request.user, payload)
-        next_cursor = (
-            _encode_cursor(dt=last.server_updated_at, tie_breaker=str(last.id))
-            if last is not None
-            else cursor
-        )
-        logger.info(
-            "chat pull success request_id=%s user_id=%s input_cursor=%s next_cursor=%s count=%s has_more=%s",
-            request_id,
-            request.user.id,
-            cursor,
-            next_cursor,
-            len(payload),
-            has_more,
-        )
-        return success_response({"cursor": next_cursor, "messages": payload, "has_more": has_more}, msg="ok", code=0)
-
-
-def _normalize_delivery_state(state: str) -> str:
-    if state in (ChatMessage.DeliveryState.PENDING, ChatMessage.DeliveryState.SENDING):
-        return ChatMessage.DeliveryState.SENT
-    if state in ChatMessage.DeliveryState.values:
-        return state
-    return ChatMessage.DeliveryState.SENT
+        scope = str(thread_uuid) if thread_id_raw else "all"
+        page, meta = read_page(queryset, request.query_params, limit, owner=request.user.pk, scope=scope)
+        return success_response({**meta, "messages": _message_payloads(request.user, page)}, msg="ok", code=0)
 
 
 def _normalize_limit(raw: str | None, default: int, max_value: int) -> int:

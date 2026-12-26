@@ -3,8 +3,10 @@ import uuid
 from django.conf import settings
 from django.db import models
 
+from chat_sync.sequence import ChatSyncClock, SyncedRow  # noqa: F401
 
-class ChatThread(models.Model):
+
+class ChatThread(SyncedRow):
     class Scenario(models.TextChoices):
         CHAT = "chat"
 
@@ -37,12 +39,18 @@ class ChatThread(models.Model):
     pinned_at = models.DateTimeField(null=True, blank=True, db_index=True)
     is_deleted = models.BooleanField(default=False, db_index=True)
     deleted_at = models.DateTimeField(null=True, blank=True)
+    cleared_through = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
     server_updated_at = models.DateTimeField(auto_now=True, db_index=True)
 
     class Meta:
         ordering = ["-updated_at"]
+        indexes = [
+            models.Index(fields=["user", "server_updated_at", "id"], name="idx_chat_thread_user_sync"),
+            models.Index(fields=["user", "sync_seq", "id"], name="idx_chat_thread_user_seq"),
+            models.Index(fields=["user", "is_pinned", "server_updated_at", "id"], name="idx_chat_thread_pinned_sync"),
+        ]
         constraints = [
             models.UniqueConstraint(fields=["user", "id"], name="uniq_chat_thread_user_thread"),
         ]
@@ -56,7 +64,7 @@ class ChatThread(models.Model):
         self.role_prompt = value or ""
 
 
-class ChatMessage(models.Model):
+class ChatMessage(SyncedRow):
     class Role(models.TextChoices):
         SYSTEM = "system"
         USER = "user"
@@ -90,6 +98,9 @@ class ChatMessage(models.Model):
         ]
         indexes = [
             models.Index(fields=["user", "server_updated_at", "id"], name="idx_chat_msg_user_sync"),
+            models.Index(fields=["user", "sync_seq", "id"], name="idx_chat_msg_user_seq"),
+            models.Index(fields=["thread", "server_updated_at", "id"], name="idx_chat_msg_thread_sync"),
+            models.Index(fields=["thread", "sync_seq", "id"], name="idx_chat_msg_thread_seq"),
             models.Index(fields=["thread", "created_at", "id"], name="idx_chat_msg_thread_created"),
             models.Index(fields=["user", "role", "-created_at", "-id"], name="idx_chat_msg_user_role_time"),
             models.Index(fields=["user", "-created_at", "-id"], name="idx_chat_msg_user_time"),

@@ -8,10 +8,10 @@ from chat_sync.models import ChatMessage, ChatMessageBlock, ChatThread
 from chat_sync.ai_models.run import ChatRun, RunStatus
 from chat_sync.ai_models.event import ChatUsageRecord
 from chat_sync.serializers import ChatPushRequestSerializer, ChatRemoteMessageSerializer
-from chat_sync.views import (
+from chat_sync.views import _to_payload
+from chat_sync.sync_writes import (
     _to_block_push_ack,
     _to_message_push_ack,
-    _to_payload,
     _upsert_message_block_update,
     _upsert_message_blocks,
 )

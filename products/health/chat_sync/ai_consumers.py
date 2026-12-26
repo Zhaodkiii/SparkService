@@ -16,6 +16,7 @@ class ChatRunConsumer(AsyncJsonWebsocketConsumer):
             await self.close(code=4401)
             return
         self.groups = set()
+        self.cursors = {}
         await self.accept()
         claims = self.scope.get("auth_claims") or {}
         self.session_group = None
@@ -47,7 +48,7 @@ class ChatRunConsumer(AsyncJsonWebsocketConsumer):
         try:
             run_id = str(uuid.UUID(str(run_id)))
             after = max(0, int(content.get("after_sequence") or 0))
-        except (TypeError, ValueError, AttributeError):
+        except (TypeError, ValueError, AttributeError, OverflowError):
             await self.send_json({"type": "run.error", "code": "chat_ws_subscription_invalid"})
             return
         run = await self._get_run(run_id)
@@ -61,19 +62,59 @@ class ChatRunConsumer(AsyncJsonWebsocketConsumer):
             return
         await self.channel_layer.group_add(group, self.channel_name)
         self.groups.add(group)
-        cursor = after
-        replay_target = run.last_sequence
-        while cursor < replay_target:
+        # A commit may have happened between authorization and group_add.
+        # Channels serializes handlers, so queued live duplicates can be
+        # discarded once replay reaches this fresh post-join watermark.
+        run = await self._get_run(run_id)
+        if run is None:
+            await self._leave(run_id)
+            await self.send_json({"type": "run.error", "code": "chat_run_not_found"})
+            return
+        self.cursors[run_id] = min(after, run.last_sequence)
+        if not await self._catch_up(run_id, run.last_sequence):
+            return
+        await self.send_json({"type": "run.subscribed", "run_id": run_id,
+                              "resume_after_sequence": self.cursors[run_id]})
+        if run.is_terminal:
+            await self._leave(run_id)
+
+    async def _leave(self, run_id):
+        group = f"chat_run_{uuid.UUID(run_id).hex}"
+        self.cursors.pop(run_id, None)
+        self.groups.discard(group)
+        await self.channel_layer.group_discard(group, self.channel_name)
+
+    async def _catch_up(self, run_id, target):
+        while self.cursors[run_id] < target:
+            cursor = self.cursors[run_id]
             events = await self._get_events(run_id, cursor)
-            if not events:
-                break
             for event in events:
+                if event["sequence"] != self.cursors[run_id] + 1:
+                    break
                 await self.send_json(event)
-            cursor = events[-1]["sequence"]
-        await self.send_json({"type": "run.subscribed", "run_id": str(run.id), "resume_after_sequence": cursor})
+                self.cursors[run_id] = event["sequence"]
+                if self.cursors[run_id] == target:
+                    return True
+            if self.cursors[run_id] == cursor:
+                await self._leave(run_id)
+                await self.send_json({"type": "run.error", "run_id": run_id,
+                                      "code": "chat_ws_replay_incomplete", "resume_after_sequence": cursor})
+                return False
+        return True
 
     async def chat_run_event(self, event):
-        await self.send_json(event.get("event") or {})
+        payload = event.get("event") or {}
+        run_id = payload.get("run_id")
+        cursor = self.cursors.get(run_id)
+        sequence = payload.get("sequence")
+        if cursor is None or not isinstance(sequence, int) or sequence <= cursor:
+            return
+        if sequence > cursor + 1 and not await self._catch_up(run_id, sequence - 1):
+            return
+        await self.send_json(payload)
+        self.cursors[run_id] = sequence
+        if payload.get("type") == "run.done":
+            await self._leave(run_id)
 
     async def chat_web_session_invalidated(self, event):
         await self.send_json({

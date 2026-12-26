@@ -61,6 +61,20 @@ class TaskMemberPermissionAPITests(APITestCase):
             },
         }
 
+    def test_chat_task_link_is_scoped_to_task_and_accessible_members(self):
+        self.client.force_authenticate(self.owner)
+        first = self.client.post("/api/v1/tasks/", self._medical_task_payload(), format="json").json()["data"]
+        other = dict(self._medical_task_payload(), title="Other task")
+        self.assertEqual(self.client.post("/api/v1/tasks/", other, format="json").status_code, 201)
+        self.client.force_authenticate(self.viewer)
+        target = {"task_id": first["id"]}
+        results = self.client.get("/api/v1/tasks/", target).json()["data"]
+        self.assertEqual([row["id"] for row in results], [first["id"]])
+        for invalid in ("", "abc", "0", "-1", str(2**63)):
+            self.assertEqual(self.client.get("/api/v1/tasks/", {"task_id": invalid}).status_code, 400)
+        self.client.force_authenticate(self.stranger)
+        self.assertEqual(self.client.get("/api/v1/tasks/", target).json()["data"], [])
+
     def test_editor_binding_can_create_task_for_shared_member(self):
         self.client.force_authenticate(self.editor)
 
