@@ -1,16 +1,15 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 from django.contrib.auth import get_user_model
-from django.db.models import Count, Max, Q
+from django.db.models import Q
 from django.utils import timezone
 
 from backoffice.conversation_serializers import format_user_display_name, format_user_status, is_anonymized_user
-from file_manager.models import ManagedFile, ManagedFileBusinessRelation
+from file_manager.models import ManagedFile
 from file_manager.serializers import ManagedFileAttachmentOutSerializer
-from file_manager.url_utils import managed_file_download_url
 from medical.models import (
     ExaminationReport,
     FollowUp,
@@ -522,10 +521,12 @@ def serialize_member_brief(
         age = today.year - member.birth_date.year - (
             (today.month, today.day) < (member.birth_date.month, member.birth_date.day)
         )
-    shared_count = UserMemberBinding.objects.filter(
-        member_id=member.id,
-        status=UserMemberBinding.Status.ACTIVE,
-    ).count()
+    shared_count = getattr(binding, "active_binding_count", None)
+    if shared_count is None:
+        shared_count = UserMemberBinding.objects.filter(
+            member_id=member.id,
+            status=UserMemberBinding.Status.ACTIVE,
+        ).count()
     return {
         "member_id": member.id,
         "binding_id": binding.id,
@@ -548,14 +549,10 @@ def serialize_member_brief(
     }
 
 
-def serialize_shared_relations(member_id: int, *, admin_user) -> list[dict]:
+def serialize_shared_relations(bindings, *, admin_user) -> list[dict]:
     reveal = admin_can_view_sensitive(admin_user)
     rows = []
-    for binding in (
-        UserMemberBinding.objects.filter(member_id=member_id)
-        .select_related("user", "invited_by")
-        .order_by("-status", "-created_at", "-id")
-    ):
+    for binding in bindings:
         user = binding.user
         rows.append(
             {
@@ -621,68 +618,6 @@ def serialize_user_summary(user, *, admin_user, stats_row=None) -> dict:
         "last_login": user.last_login,
         **stats,
     }
-
-
-def build_timeline_events(member_id: int, *, limit: int = 30) -> list[dict]:
-    events: list[dict] = []
-    for case in MedicalCase.objects.filter(member_id=member_id, is_deleted=False).order_by("-updated_at")[:20]:
-        events.append(
-            {
-                "date": case.updated_at,
-                "type": "medical_case",
-                "resource_id": case.id,
-                "title": case.title or case.diagnosis_summary or "病例",
-            }
-        )
-    for report in HealthExamReport.objects.filter(member_id=member_id, is_deleted=False).order_by("-exam_date", "-updated_at")[:20]:
-        events.append(
-            {
-                "date": report.exam_date or report.updated_at.date() if hasattr(report.updated_at, "date") else report.updated_at,
-                "type": "health_exam_report",
-                "resource_id": report.id,
-                "title": report.institution_name or "体检报告",
-            }
-        )
-    for report in ExaminationReport.objects.filter(member_id=member_id, is_deleted=False).order_by("-performed_at", "-updated_at")[:20]:
-        events.append(
-            {
-                "date": report.performed_at or report.updated_at,
-                "type": "examination_report",
-                "resource_id": report.id,
-                "title": report.item_name or "检查报告",
-            }
-        )
-    for plan in MedicationPlan.objects.filter(member_id=member_id, is_deleted=False).order_by("-start_date", "-updated_at")[:20]:
-        events.append(
-            {
-                "date": plan.start_date,
-                "type": "medication_plan",
-                "resource_id": plan.id,
-                "title": plan.drug_name or "用药计划",
-            }
-        )
-    for visit in Visit.objects.filter(member_id=member_id, is_deleted=False).order_by("-visited_at", "-updated_at")[:20]:
-        events.append(
-            {
-                "date": visit.visited_at or visit.updated_at,
-                "type": "visit",
-                "resource_id": visit.id,
-                "title": visit.department or "就诊记录",
-            }
-        )
-
-    def sort_key(item):
-        value = item.get("date")
-        if isinstance(value, date) and not isinstance(value, datetime):
-            return timezone.make_aware(datetime.combine(value, datetime.min.time()))
-        if value is None:
-            return timezone.make_aware(datetime.min.replace(tzinfo=None), timezone.get_current_timezone())
-        if timezone.is_naive(value):
-            return timezone.make_aware(value, timezone.get_current_timezone())
-        return value
-
-    events.sort(key=sort_key, reverse=True)
-    return events[:limit]
 
 
 def _serialize_attachment_list_item(obj: ManagedFile, *, admin_user) -> dict:

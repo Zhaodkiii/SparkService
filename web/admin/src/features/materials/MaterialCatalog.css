@@ -1,0 +1,78 @@
+.materials {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+}
+.materials :deep(.ant-space) {
+  max-width: 100%;
+}
+.materials :deep(.ant-table-cell) {
+  vertical-align: middle;
+}
+.materials :deep(.ant-table-thead th) {
+  white-space: nowrap;
+}
+.page-heading h1 {
+  margin: 0;
+}
+.page-heading p,
+.upload-help {
+  color: #64748b;
+}
+.pack-summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.missing-cover {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 64px;
+  height: 64px;
+  background: #f1f5f9;
+  color: #64748b;
+  font-size: 12px;
+  border-radius: 8px;
+}
+small {
+  display: block;
+  color: #64748b;
+  margin-top: 4px;
+}
+.draft-badge {
+  color: #b45309;
+}
+.editor-footer {
+  position: sticky;
+  bottom: 0;
+  background: white;
+  padding: 12px 0;
+  border-top: 1px solid #eee;
+  z-index: 2;
+}
+.phone {
+  max-width: 360px;
+  margin: auto;
+}
+.phone > img {
+  width: 100%;
+  height: auto;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+}
+.grid img {
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: contain;
+}
+input[type="file"] {
+  max-width: 230px;
+}
+code {
+  white-space: pre-wrap;
+}

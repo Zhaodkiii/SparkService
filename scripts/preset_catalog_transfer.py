@@ -232,12 +232,13 @@ def check_oss(payload):
 
 def ensure_destination(payload):
     from django.db.models import Q
-    from diary_presets.models import Template, Upload, ResourceTask
+    from diary_presets.models import Template, Upload
+    from resource_queue.models import ResourceTask
     indexed = validate_payload(payload)
     if connection.vendor == 'mysql':
         tables = {model(label)._meta.db_table for label in LABELS}
         tables.update(model(label)._meta.db_table for label in (
-            'diary_presets.upload', 'diary_presets.resourceTask', 'diary_presets.downloadplan',
+            'diary_presets.upload', ResourceTask._meta.label_lower, 'diary_presets.downloadplan',
             'diary_presets.searchstate', 'material_library.libraryfavorite', 'material_library.materialfavorite'))
         with connection.cursor() as cursor:
             cursor.execute('SELECT TABLE_NAME, ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()')
@@ -278,7 +279,8 @@ def sync_product(record, fields):
 
 
 def delete_public():
-    from diary_presets.models import Template, Version, Upload, DownloadPlan, Event, CatalogEntry, ResourceTask
+    from diary_presets.models import Template, Version, Upload, DownloadPlan, Event, CatalogEntry
+    from resource_queue.models import ResourceTask
     from material_library.models import MaterialLibrary, LibraryVersion, LibraryItem, LibraryFavorite
     templates = Template.objects.filter(audience='public')
     versions = Version.objects.filter(template__in=templates)
@@ -305,6 +307,10 @@ def mapped_fields(record, mapping):
     for field in model(record['model'])._meta.fields:
         if field.remote_field and fields[field.name] is not None:
             fields[field.name] = mapping[field.remote_field.model._meta.label_lower][str(fields[field.name])]
+        elif field.get_internal_type() == 'DateTimeField' and field.name in fields:
+            # Django exports sub-millisecond values as .000Z but re-encodes
+            # exact seconds as Z. Compare typed times without changing JSON fields.
+            fields[field.name] = field.to_python(fields[field.name])
     return fields
 
 

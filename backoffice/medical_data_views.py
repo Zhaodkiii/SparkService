@@ -3,25 +3,25 @@ from __future__ import annotations
 import time
 from datetime import datetime
 
+from backoffice.query import positive_int
 from django.contrib.auth import get_user_model
 from django.core.paginator import Paginator
-from django.db.models import Q
+from django.db.models import Q, Count
+from backoffice.medical_data_timeline import timeline_page
 from django.shortcuts import get_object_or_404
 from django.utils.dateparse import parse_datetime
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.views import APIView
 
-from common.permissions import AdminCodePermission
+from shared.permissions import AdminCodePermission
 from common.response import error_response, success_response
 from file_manager.models import ManagedFile
 from file_manager.url_utils import managed_file_download_url
 from medical.models import (
-    MedicationPlan,
     MedicationRecord,
     MedicineBox,
     Member,
-    Prescription,
     UserMemberBinding,
 )
 
@@ -31,9 +31,7 @@ from backoffice.medical_data_serializers import (
     RESOURCE_TYPE_MAP,
     admin_can_download_attachment,
     admin_permissions_payload,
-    build_timeline_events,
     compute_quality_flags,
-    member_attachments_queryset,
     user_attachments_queryset,
     serialize_list_item,
     serialize_member_brief,
@@ -217,7 +215,10 @@ class AdminMedicalDataUserMembersView(APIView):
                 status=UserMemberBinding.Status.ACTIVE,
                 member__is_deleted=False,
             )
-            .select_related("member")
+            .select_related("member", "member__admin_medical_stats")
+            .annotate(active_binding_count=Count("member__user_bindings", filter=Q(
+                member__user_bindings__status=UserMemberBinding.Status.ACTIVE
+            )))
             .order_by("-member__is_primary", "-member__updated_at", "-id")
         )
 
@@ -234,7 +235,9 @@ class AdminMedicalDataUserMembersView(APIView):
 
         members = []
         for binding in page_obj.object_list:
-            member_stats = get_member_stats_row(binding.member_id, allow_refresh=False)
+            member_stats = getattr(binding.member, "admin_medical_stats", None)
+            if member_stats is None:
+                member_stats = get_member_stats_row(binding.member_id, allow_refresh=False)
             members.append(
                 serialize_member_brief(
                     binding.member,
@@ -361,12 +364,9 @@ class AdminMedicalDataMemberTimelineView(APIView):
         except Member.DoesNotExist:
             return error_response(msg="member_not_found", code=-1, status_code=status.HTTP_404_NOT_FOUND)
 
-        limit = min(max(int(request.query_params.get("limit", "30")), 1), 100)
+        limit = min(positive_int(request, "limit", 30), 100)
         page, page_size = paginate_params(request, default_page_size=limit)
-        events = build_timeline_events(member_id, limit=page_size * page)
-        start_idx = (page - 1) * page_size
-        end_idx = start_idx + page_size
-        items = events[start_idx:end_idx]
+        items, total = timeline_page(member_id, page, page_size)
 
         duration_ms = int((time.perf_counter() - start) * 1000)
         return success_with_meta(
@@ -375,8 +375,8 @@ class AdminMedicalDataMemberTimelineView(APIView):
                 "pagination": {
                     "page": page,
                     "page_size": page_size,
-                    "total": len(events),
-                    "total_pages": max(1, (len(events) + page_size - 1) // page_size),
+                    "total": total,
+                    "total_pages": max(1, (total + page_size - 1) // page_size),
                 },
             },
             duration_ms=duration_ms,
@@ -435,10 +435,8 @@ class AdminMedicalDataSharedRelationsView(APIView):
             queryset = queryset.filter(status=UserMemberBinding.Status.ACTIVE)
 
         page, page_size = paginate_params(request)
-        ordered = list(queryset.order_by("-status", "-created_at", "-id"))
-        paginator = Paginator(ordered, page_size)
+        paginator = Paginator(queryset.order_by("-status", "-created_at", "-id"), page_size)
         page_obj = paginator.get_page(page)
-        page_member_ids = [b.member_id for b in page_obj.object_list]
 
         write_audit_log(
             request,
@@ -446,13 +444,11 @@ class AdminMedicalDataSharedRelationsView(APIView):
             resource_type="member",
             resource_id=str(member_id),
         )
-        all_rows = serialize_shared_relations(member_id, admin_user=request.user)
-        if not include_history:
-            all_rows = [row for row in all_rows if row["status"] == UserMemberBinding.Status.ACTIVE]
+        items = serialize_shared_relations(page_obj.object_list, admin_user=request.user)
         duration_ms = int((time.perf_counter() - start) * 1000)
         return success_with_meta(
             {
-                "items": all_rows,
+                "items": items,
                 "pagination": {
                     "page": page_obj.number,
                     "page_size": page_size,

@@ -1,6 +1,7 @@
+from rest_framework.exceptions import ValidationError
+from backoffice.query import pagination, positive_int, created_between, query_date
 from django.core.paginator import Paginator
 from django.db.models import Q
-from django.utils.dateparse import parse_date
 from rest_framework import status
 from rest_framework.views import APIView
 
@@ -32,9 +33,12 @@ class AdminSystemLogListView(APIView):
         module = (request.query_params.get("module") or "access").strip()
         if not date_value:
             raise APIError("date_required", code=40076, status_code=400)
-        if parse_date(date_value) is None:
+        try:
+            query_date(date_value, "date")
+        except ValidationError:
             raise APIError("invalid_log_date", code=40072, status_code=400)
 
+        page, page_size = pagination(request, 50, 200)
         query = SystemLogQuery(
             date=date_value,
             module=module,
@@ -43,8 +47,8 @@ class AdminSystemLogListView(APIView):
             request_id=(request.query_params.get("request_id") or "").strip(),
             path=(request.query_params.get("path") or "").strip(),
             keyword=(request.query_params.get("keyword") or "").strip(),
-            page=int(request.query_params.get("page", "1")),
-            page_size=int(request.query_params.get("page_size", "50")),
+            page=page,
+            page_size=page_size,
             order=(request.query_params.get("order") or "desc").strip() or "desc",
         )
         payload = SystemLogService.query(query)
@@ -64,7 +68,8 @@ class AdminSystemLogDetailView(APIView):
     def get(self, request):
         date_value = (request.query_params.get("date") or "").strip()
         module = (request.query_params.get("module") or "").strip()
-        line_no = int(request.query_params.get("line_no", "0"))
+        line_no = positive_int(request, "line_no", 0)
+        query_date(date_value, "date")
         if not date_value or not module or line_no < 1:
             raise APIError("invalid_detail_query", code=40077, status_code=400)
 
@@ -91,8 +96,6 @@ class AdminLoginAuditListView(APIView):
         bundle_id = (request.query_params.get("bundle_id") or "").strip()
         device_id = (request.query_params.get("device_id") or "").strip()
         keyword = (request.query_params.get("keyword") or "").strip()
-        date_from = (request.query_params.get("date_from") or "").strip()
-        date_to = (request.query_params.get("date_to") or "").strip()
 
         if provider:
             queryset = queryset.filter(provider=provider)
@@ -109,13 +112,9 @@ class AdminLoginAuditListView(APIView):
                 Q(user_agent__icontains=keyword)
                 | Q(raw_claims__icontains=keyword)
             )
-        if date_from:
-            queryset = queryset.filter(created_at__date__gte=date_from)
-        if date_to:
-            queryset = queryset.filter(created_at__date__lte=date_to)
+        queryset = created_between(queryset, request)
 
-        page = int(request.query_params.get("page", "1"))
-        page_size = min(int(request.query_params.get("page_size", "20")), 100)
+        page, page_size = pagination(request)
         page_obj = Paginator(queryset, page_size).get_page(page)
 
         payload = {

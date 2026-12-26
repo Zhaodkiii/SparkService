@@ -1,3 +1,4 @@
+from backoffice.query import pagination, created_between
 from django.contrib.auth import get_user_model
 from django.core.paginator import Paginator
 from django.db.models import Q
@@ -15,7 +16,7 @@ from backoffice.serializers import (
     AdminAccessDenyHitSerializer,
 )
 from common.exceptions import APIError
-from common.permissions import AdminCodePermission
+from shared.permissions import AdminCodePermission
 from common.response import success_response
 
 User = get_user_model()
@@ -40,12 +41,11 @@ class AdminAccessDenyListCreateView(APIView):
         q = (request.query_params.get("q") or "").strip()
         if q:
             filters = Q(dimension_value__icontains=q) | Q(reason_note__icontains=q)
-            if q.isdigit():
+            if q.isascii() and q.isdigit() and len(q) <= 18:
                 filters |= Q(related_user_id=int(q))
             queryset = queryset.filter(filters)
 
-        page = int(request.query_params.get("page", "1"))
-        page_size = min(int(request.query_params.get("page_size", "20")), 100)
+        page, page_size = pagination(request)
         paginator = Paginator(queryset, page_size)
         page_obj = paginator.get_page(page)
         payload = {
@@ -162,8 +162,6 @@ class AdminAccessDenyHitListView(APIView):
         hit_dimension = (request.query_params.get("hit_dimension") or "").strip()
         provider = (request.query_params.get("provider") or "").strip()
         deny_entry_id = (request.query_params.get("deny_entry_id") or "").strip()
-        date_from = (request.query_params.get("date_from") or "").strip()
-        date_to = (request.query_params.get("date_to") or "").strip()
         q = (request.query_params.get("q") or "").strip()
 
         if action:
@@ -172,14 +170,11 @@ class AdminAccessDenyHitListView(APIView):
             queryset = queryset.filter(hit_dimension=hit_dimension)
         if provider:
             queryset = queryset.filter(provider=provider)
-        if deny_entry_id.isdigit():
+        if deny_entry_id.isascii() and deny_entry_id.isdigit() and len(deny_entry_id) <= 18:
             queryset = queryset.filter(deny_entry_id=int(deny_entry_id))
-        if date_from:
-            queryset = queryset.filter(created_at__date__gte=date_from)
-        if date_to:
-            queryset = queryset.filter(created_at__date__lte=date_to)
+        queryset = created_between(queryset, request)
         if q:
-            queryset = queryset.filter(
+            filters = (
                 Q(hit_value__icontains=q)
                 | Q(device_id__icontains=q)
                 | Q(ip_address__icontains=q)
@@ -187,13 +182,14 @@ class AdminAccessDenyHitListView(APIView):
                 | Q(attempted_email__icontains=q)
                 | Q(attempted_phone__icontains=q)
             )
-            if q.isdigit():
-                queryset = queryset.filter(
+            if q.isascii() and q.isdigit() and len(q) <= 18:
+                filters |= (
                     Q(attempted_user_id=int(q)) | Q(deny_entry_id=int(q))
                 )
 
-        page = int(request.query_params.get("page", "1"))
-        page_size = min(int(request.query_params.get("page_size", "20")), 100)
+            queryset = queryset.filter(filters)
+
+        page, page_size = pagination(request)
         paginator = Paginator(queryset, page_size)
         page_obj = paginator.get_page(page)
         payload = {

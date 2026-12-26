@@ -841,14 +841,24 @@ class AdminPermissionSerializer(serializers.ModelSerializer):
 
 
 class AdminRolePermissionAssignSerializer(serializers.Serializer):
+    expected_permission_codes = serializers.ListField(child=serializers.CharField(max_length=128))
     permission_codes = serializers.ListField(child=serializers.CharField(max_length=128), allow_empty=True)
 
 
 class AdminUserRoleAssignSerializer(serializers.Serializer):
+    expected_role_codes = serializers.ListField(child=serializers.CharField(max_length=64))
     role_codes = serializers.ListField(child=serializers.CharField(max_length=64), allow_empty=True)
 
 
+class RedactedAuditField(serializers.Field):
+    def to_representation(self, value):
+        from backoffice.audit import sanitize
+        return sanitize(value)
+
+
 class AdminAuditLogSerializer(serializers.ModelSerializer):
+    request_payload = RedactedAuditField(read_only=True)
+    response_payload = RedactedAuditField(read_only=True)
     user_name = serializers.CharField(source="user.username", read_only=True)
 
     class Meta:
@@ -873,6 +883,7 @@ class AdminAuditLogSerializer(serializers.ModelSerializer):
 
 
 class AdminLoginAuditSerializer(serializers.ModelSerializer):
+    raw_claims = RedactedAuditField(read_only=True)
     user_name = serializers.SerializerMethodField()
 
     class Meta:

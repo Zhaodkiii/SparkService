@@ -1,5 +1,6 @@
 """Persistent batch orchestration over existing per-resource HMAC sync protocols."""
-import importlib
+from dataclasses import dataclass
+from types import ModuleType
 import uuid
 from datetime import timedelta
 from celery import shared_task
@@ -11,25 +12,38 @@ from rest_framework.views import APIView
 from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 from django.shortcuts import get_object_or_404
-from material_library.sync_protocol import SyncError, digest
+from infrastructure.messaging.sync_protocol import SyncError, digest
 from material_library.sync_transport import source_config
 from .models import ContentSyncBatch
 
-MODULES={'template':'diary_presets','material':'material_library','font':'font_library'}
+from diary_presets import models as presets, tasks as preset_tasks, sync_protocol as preset_protocol, sync_engine as preset_engine
+from material_library import models as materials, tasks as material_tasks, sync_protocol as material_protocol, sync_engine as material_engine
+from font_library import models as fonts, tasks as font_tasks, sync_protocol as font_protocol, sync_engine as font_engine
 
-def module(kind,name):return importlib.import_module(MODULES[kind]+'.'+name)
 
-def models_for(kind):
-    m=module(kind,'models')
-    return {'template':('Template','PresetSyncTask'),'material':('MaterialLibrary','MaterialSyncTask'),'font':('FontFamily','FontSyncTask')}[kind],m
+@dataclass(frozen=True)
+class SyncSource:
+    entity: type
+    task: type
+    protocol: ModuleType
+    engine: ModuleType
+    tasks: ModuleType
 
-def entity(kind,pk):
-    names,m=models_for(kind)
-    return getattr(m,names[0]).objects.select_related('current').get(pk=pk)
+
+SOURCES = {
+    "template": SyncSource(presets.Template, presets.PresetSyncTask, preset_protocol, preset_engine, preset_tasks),
+    "material": SyncSource(materials.MaterialLibrary, materials.MaterialSyncTask, material_protocol, material_engine, material_tasks),
+    "font": SyncSource(fonts.FontFamily, fonts.FontSyncTask, font_protocol, font_engine, font_tasks),
+}
+
+
+def entity(kind, pk):
+    return SOURCES[kind].entity.objects.select_related("current").get(pk=pk)
+
 
 def task_model(kind):
-    names,m=models_for(kind)
-    return getattr(m,names[1])
+    return SOURCES[kind].task
+
 
 def allowed(user):
     # Batch may include all four resource kinds and prices; restrict to existing superadmins.
@@ -39,7 +53,7 @@ def source_enabled():
     enabled,reason=source_config()
     if not enabled:raise SyncError('SOURCE_DISABLED',reason)
 
-def frozen(entry):return module(entry['kind'],'sync_protocol').snapshot_for(entity(entry['kind'],entry['id']))
+def frozen(entry):return SOURCES[entry['kind']].protocol.snapshot_for(entity(entry['kind'],entry['id']))
 
 def batch_receipts():
     """Latest confirmed batch receipt for each resource, without sorting JSON."""
@@ -66,7 +80,7 @@ def sync_state(kind,obj,receipts):
         if e.get('via'):
             from diary_presets.sync_protocol import library_snapshot
             current=library_snapshot(obj.current) if obj.current_id else None
-        else:current=module(kind,'sync_protocol').snapshot_for(obj)
+        else:current=SOURCES[kind].protocol.snapshot_for(obj)
         if current!=e['snapshot']:return 'pending'
     except (SyncError,ObjectDoesNotExist):return 'pending'
     if e['state']=='succeeded':return 'succeeded'
@@ -105,14 +119,14 @@ def make_plan(selection):
         key=kind+':'+str(pk)
         if key in entries:return
         if key in visiting:raise SyncError('DEPENDENCY_CYCLE','依赖存在循环')
-        if kind not in MODULES:raise SyncError('INVALID_SELECTION','资源类型无效')
+        if kind not in SOURCES:raise SyncError('INVALID_SELECTION','资源类型无效')
         visiting.add(key)
         obj=entity(kind,pk)
         if kind=='material' and obj.template_id:
             add('template',obj.template_id,'配套素材需随整本同步')
             if key not in entries:raise SyncError('BINDING_STALE','素材未绑定到模板当前发布版本，请先发布绑定')
             visiting.discard(key);return
-        snap=module(kind,'sync_protocol').snapshot_for(obj)
+        snap=SOURCES[kind].protocol.snapshot_for(obj)
         deps=[];embedded=[]
         if kind=='template':
             for lib in snap['libraries']:
@@ -161,7 +175,7 @@ def render(batch):
         value={k:v for k,v in entry.items() if k!='snapshot'}
         if entry.get('task_id'):
             t=task_model(entry['kind']).objects.filter(pk=entry['task_id']).first()
-            if t:value['task']=module(entry['kind'],'sync_engine').task_json(t)
+            if t:value['task']=SOURCES[entry['kind']].engine.task_json(t)
         entries.append(value)
     return dict(id=str(batch.pk),state=batch.state,plan_hash=batch.plan_hash,expires_at=batch.expires_at,created_at=batch.created_at,entries=entries)
 
@@ -214,7 +228,7 @@ class Confirm(Base):
                 e.update(state='succeeded',reason='当前版本已同步，自动跳过')
         from celery import current_app
         registered=current_app.control.inspect(timeout=2).registered() or {}
-        needed={'backoffice.content_sync.run_batch'}|{MODULES[e['kind']]+'.tasks.run_sync_task' for e in b.entries if e['state']!='embedded'}
+        needed={'backoffice.content_sync.run_batch'}|{SOURCES[e['kind']].tasks.run_sync_task.name for e in b.entries if e['state']!='embedded'}
         if not any(needed<=set(tasks) for tasks in registered.values()):raise SyncError('WORKER_UNAVAILABLE','请先重启并确认本地同步 worker 在线')
         b.state='running';b.actor=request.user;b.save()
         transaction.on_commit(lambda:enqueue(b.pk))
@@ -232,7 +246,7 @@ class Retry(Base):
                 t=task_model(e['kind']).objects.filter(pk=e.get('task_id')).first()
                 if t and (t.commit_status=='committed' or t.state in ('outcome_unknown','committed_verification_pending')):
                     t.result={**t.result,'manual_retry':False,'network_failures':0};t.save();e['state']='running'
-                    transaction.on_commit(lambda kind=e['kind'],pk=t.pk:module(kind,'tasks').enqueue(pk))
+                    transaction.on_commit(lambda kind=e['kind'],pk=t.pk:SOURCES[kind].tasks.enqueue(pk))
                 else:e['state']='pending';e.pop('task_id',None)
         b.state='running';b.save();transaction.on_commit(lambda:enqueue(b.pk))
         return Response(render(b),status=202)
@@ -278,13 +292,13 @@ def run_batch(pk, expected_updated=None):
                     t=task_model(e['kind']).objects.create(side='source',source_environment=settings.MATERIAL_SYNC_ENVIRONMENT_ID,library_uuid=e['id'],source_version=s['source_version'],content_hash=s['content_hash'],snapshot=s,actor=b.actor,idempotency_key=uuid.uuid4().hex)
                     e.update(task_id=str(t.pk),state='running')
                     in_flight+=1
-                    transaction.on_commit(lambda kind=e['kind'],tid=t.pk:module(kind,'tasks').enqueue(tid))
+                    transaction.on_commit(lambda kind=e['kind'],tid=t.pk:SOURCES[kind].tasks.enqueue(tid))
                 else:t=task_model(e['kind']).objects.get(pk=e['task_id'])
                 if t.state=='ready':
                     if frozen(e)!=e['snapshot']:raise SyncError('SOURCE_CHANGED','预检期间本地资源已变化')
                     if not t.expires_at or t.expires_at<timezone.now():raise SyncError('PREFLIGHT_EXPIRED','生产预检已过期')
                     t.state='queued';t.save()
-                    transaction.on_commit(lambda kind=e['kind'],tid=t.pk:module(kind,'tasks').enqueue(tid))
+                    transaction.on_commit(lambda kind=e['kind'],tid=t.pk:SOURCES[kind].tasks.enqueue(tid))
                 if t.state=='succeeded':
                     e['state']='succeeded'
                     in_flight-=1

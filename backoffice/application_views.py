@@ -3,7 +3,7 @@ from django.conf import settings
 from rest_framework.views import APIView
 
 from backoffice.scope import Identity, scope_for_request
-from common.permissions import AdminOnlyPermission
+from shared.permissions import AdminOnlyPermission
 from common.response import success_response
 from notification_center.channels import binding_overview
 

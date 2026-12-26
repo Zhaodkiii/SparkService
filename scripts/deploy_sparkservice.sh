@@ -21,6 +21,7 @@ for cmd in rsync python3 tar; do command -v "$cmd" >/dev/null || fail "缺少 $c
 # 不转发开发机导出的 Django、Compose、Vite、Next 或包源配置。
 clean() { env -i PATH="$PATH" HOME="$HOME" LANG=en_US.UTF-8 NEXT_TELEMETRY_DISABLED=1 CI=1 "$@"; }
 remote() { clean ssh -o BatchMode=yes -o ConnectTimeout=12 "$host" "cd '$base' && env -i HOME=\"\$HOME\" PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 python3.12 -I - $1" < "$here/spark_release.py"; }
+clean python3 -I "$src/scripts/check_architecture.py"
 if [[ "$mode" != --build-only ]]; then
   remote check
 fi
@@ -38,14 +39,16 @@ exclude=(--exclude='.env*' --exclude='*.env*' --exclude='.deploy.env*'
   --exclude='.venv' --exclude='logs' --exclude='node_modules' --exclude='.next'
   --exclude='dist' --exclude='coverage' --exclude='test-results' --exclude='playwright-report')
 cd "$src"
-# 后端模块使用显式清单，新增一级应用时同步更新此处。
-modules=(SparkService accounts ai_config ai_production ai_runtime app_version backoffice
-  billing chat_sync common components content diary_customizations diary_presets file_manager
-  font_library hospital_care material_library medical notification_center nutrition print_orders
-  public_experience regions subscriptions support_center task_system zdk_migration scripts)
+# The same application registry drives Django and backend packaging.
+roots="$(clean python3 -I config/products.py)"
+modules=()
+while IFS= read -r module; do
+  [[ "$module" =~ ^[a-zA-Z0-9_]+$ && -d "$module" ]] || fail "缺少服务端模块 $module"
+  modules+=("$module")
+done <<< "$roots"
 clean rsync -rt "${exclude[@]}" --exclude='*/deploy_sparkservice.sh' --exclude='spark_release.py' \
   manage.py requirements*.txt "${modules[@]}" "$out/backend/"
-[[ -s "$out/backend/billing/certificates/AppleRootCA-G3.cer" ]] || fail "缺少 Apple 根证书"
+[[ -s "$out/backend/products/travel/billing/certificates/AppleRootCA-G3.cer" ]] || fail "缺少 Apple 根证书"
 
 build_site() {
   local name="$1" dir="$2" dest="$out/sites/$3"
@@ -70,9 +73,9 @@ build_site() {
     fi
   )
 }
-if [[ "${BUILD_FRONTEND_LOCAL:-1}" == 1 ]]; then build_site admin "$src/backoffice-web" frontend-dist; fi
-if [[ "${BUILD_OPEN_WEB_LOCAL:-1}" == 1 ]]; then build_site open "$src/open-web" open-web-dist; fi
-if [[ "${BUILD_CHAT_WEB_LOCAL:-1}" == 1 ]]; then build_site chat "$src/chat-web" chat-web-standalone; fi
+if [[ "${BUILD_FRONTEND_LOCAL:-1}" == 1 ]]; then build_site admin "$src/web/admin" frontend-dist; fi
+if [[ "${BUILD_OPEN_WEB_LOCAL:-1}" == 1 ]]; then build_site open "$src/web/open" open-web-dist; fi
+if [[ "${BUILD_CHAT_WEB_LOCAL:-1}" == 1 ]]; then build_site chat "$src/web/chat" chat-web-standalone; fi
 clean env COPYFILE_DISABLE=1 tar -czf "$work/release.tgz" -C "$out" backend sites
 digest="$(clean python3 -I "$here/spark_release.py" inspect "$work/release.tgz")"
 echo "发布包检查通过 SHA256=$digest"

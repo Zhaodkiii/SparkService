@@ -847,7 +847,7 @@ class BackofficeBlacklistTests(TestCase):
         AdminUserRole.objects.create(user=self.staff_user, role=super_admin)
         self.client.force_authenticate(user=self.staff_user)
 
-    @patch("accounts.infrastructure.sms_provider.AliyunSMSProvider.send_account_banned")
+    @patch("infrastructure.providers.sms_provider.AliyunSMSProvider.send_account_banned")
     def test_create_blacklist_by_user_disables_account(self, mock_send):
         mock_send.return_value = type(
             "R",
@@ -865,7 +865,7 @@ class BackofficeBlacklistTests(TestCase):
         self.assertTrue(AdminAuditLog.objects.filter(action="admin.user.blacklist.create").exists())
 
     def test_create_blacklist_by_phone_without_user(self):
-        with patch("accounts.infrastructure.sms_provider.AliyunSMSProvider.send_account_banned") as mock_send:
+        with patch("infrastructure.providers.sms_provider.AliyunSMSProvider.send_account_banned") as mock_send:
             mock_send.return_value = type(
                 "R",
                 (),
@@ -885,7 +885,7 @@ class BackofficeBlacklistTests(TestCase):
             ).exists()
         )
 
-    @patch("accounts.infrastructure.sms_provider.AliyunSMSProvider.send_account_banned")
+    @patch("infrastructure.providers.sms_provider.AliyunSMSProvider.send_account_banned")
     def test_create_blacklist_by_phone_with_user_only_user_entry(self, mock_send):
         mock_send.return_value = type(
             "R",
@@ -935,7 +935,7 @@ class BackofficeBlacklistTests(TestCase):
         matched = next(row for row in response.data["data"]["items"] if row["id"] == self.target_user.id)
         self.assertEqual(matched.get("phone_number"), "+8613800138000")
 
-    @patch("accounts.infrastructure.sms_provider.AliyunSMSProvider.send_account_banned")
+    @patch("infrastructure.providers.sms_provider.AliyunSMSProvider.send_account_banned")
     def test_blacklist_list_display_value_not_masked(self, mock_send):
         mock_send.return_value = type(
             "R",
@@ -967,7 +967,7 @@ class BackofficeBlacklistTests(TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
-    @patch("accounts.infrastructure.sms_provider.AliyunSMSProvider.send_account_banned")
+    @patch("infrastructure.providers.sms_provider.AliyunSMSProvider.send_account_banned")
     def test_revoke_blacklist_entry(self, mock_send):
         mock_send.return_value = type(
             "R",
@@ -1002,7 +1002,7 @@ class BackofficeBlacklistTests(TestCase):
         self.target_user.refresh_from_db()
         self.assertTrue(self.target_user.is_active)
 
-    @patch("accounts.infrastructure.sms_provider.AliyunSMSProvider.send_account_banned")
+    @patch("infrastructure.providers.sms_provider.AliyunSMSProvider.send_account_banned")
     def test_create_blacklist_by_user_expands_devices(self, mock_send):
         mock_send.return_value = type(
             "R",

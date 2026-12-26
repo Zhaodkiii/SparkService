@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 一键启动：SparkService 后端 (2026) + backoffice-web (6018) + open-web (2028)
+# 一键启动：SparkService 后端 (2026) + web/admin (6018) + web/open (2028) + web/public (6028) + 可选本地模板处理器
 
 set -euo pipefail
 

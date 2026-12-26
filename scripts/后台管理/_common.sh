@@ -5,9 +5,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SPARK_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-BACKOFFICE_WEB="$SPARK_ROOT/backoffice-web"
-OPEN_WEB="$SPARK_ROOT/open-web"
-PUBLIC_WEB="$SPARK_ROOT/public-web"
+BACKOFFICE_WEB="$SPARK_ROOT/web/admin"
+OPEN_WEB="$SPARK_ROOT/web/open"
+PUBLIC_WEB="$SPARK_ROOT/web/public"
 PUBLIC_WEB_PORT="${PUBLIC_WEB_PORT:-6028}"
 VENV_PYTHON="$SPARK_ROOT/.venv/bin/python"
 PID_DIR="$SCRIPT_DIR/.pids"
@@ -224,7 +224,7 @@ start_travel_components() {
   if [[ -z "$(port_pids "$PUBLIC_WEB_PORT")" ]]; then
     (
       cd "$PUBLIC_WEB"
-      [[ -x node_modules/.bin/vite ]] || npm ci --offline --no-audit --no-fund
+      [[ -x node_modules/.bin/vite ]] || npm ci --prefer-offline --no-audit --no-fund
       nohup node node_modules/vite/bin/vite.js --host 127.0.0.1 --port "$PUBLIC_WEB_PORT" --strictPort >>"$LOG_DIR/public-web.log" 2>&1 &
       echo $! >"$PID_DIR/public-web.pid"
     )

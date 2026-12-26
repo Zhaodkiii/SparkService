@@ -10,6 +10,7 @@ case "$mode" in
     *) echo "Usage: $0 [--smoke|--upgrade]" >&2; exit 2 ;;
 esac
 root=$PWD
+.venv/bin/python -B scripts/check_architecture.py
 umask 077
 work=$(mktemp -d /tmp/tdmysql.XXXXXX)
 sock="$work/db.sock"
@@ -67,6 +68,7 @@ fi
 manage migrate --noinput --verbosity 0
 if [[ "$mode" == "--upgrade" ]]; then
     offline_python scripts/legacy_upgrade_probe.py verify
+    offline_python -m tests.queue_upgrade_probe
 fi
 manage makemigrations --check --dry-run
 rehearse() {
@@ -74,8 +76,8 @@ rehearse() {
     manage "$@" --batch B01 --apply
     manage "$@" --batch B01 --apply
 }
-rehearse import_travel_accounts accounts/fixtures/travel_accounts_synthetic.json
-rehearse import_travel_snapshot billing/fixtures/travel_wallet_synthetic.json
+rehearse import_travel_accounts shared/accounts/fixtures/travel_accounts_synthetic.json
+rehearse import_travel_snapshot products/travel/billing/fixtures/travel_wallet_synthetic.json
 if [[ "$mode" == "--upgrade" ]]; then
     manage test --noinput
     offline_python - <<'PY'
@@ -83,7 +85,7 @@ import django
 import pytest
 from pathlib import Path
 django.setup()
-targets = [str(path) for folder in ('chat_sync/tests', 'chat-web/contracts')
+targets = [str(path) for folder in ('products/health/chat_sync/tests', 'web/chat/contracts')
            for path in Path(folder).rglob('test*.py')
            if any(line.startswith('def test_') for line in path.read_text().splitlines())]
 assert targets

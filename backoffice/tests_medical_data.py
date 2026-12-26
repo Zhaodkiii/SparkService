@@ -256,6 +256,33 @@ class AdminMedicalDataTests(TestCase):
         self.assertIn("unlinked.jpg", names)
         self.assertNotIn("other-user.jpg", names)
 
+    def test_shared_relations_only_serialize_the_requested_page(self):
+        for index in range(3):
+            user=User.objects.create_user(username=f"shared{index}")
+            UserMemberBinding.objects.create(user=user,member=self.member,relationship="other",
+                                             role=UserMemberBinding.Role.EDITOR)
+        self.client.force_authenticate(user=self.superuser)
+        url=f"/api/admin/v1/medical-data/users/{self.medical_user.pk}/members/{self.member.pk}/shared-relations/"
+        ids=set()
+        for page in (1,2):
+            data=self.client.get(url,{"page":page,"page_size":2}).json()["data"]
+            self.assertEqual(data["pagination"]["total"],4)
+            self.assertEqual(len(data["items"]),2)
+            ids.update(row["binding_id"] for row in data["items"])
+        self.assertEqual(len(ids),4)
+
+    def test_timeline_counts_all_sources_beyond_twenty(self):
+        MedicalCase.objects.bulk_create([MedicalCase(user=self.medical_user,member=self.member,title=f"case-{i}") for i in range(23)])
+        self.client.force_authenticate(user=self.superuser)
+        url=f"/api/admin/v1/medical-data/users/{self.medical_user.pk}/members/{self.member.pk}/timeline/"
+        seen=set()
+        for page in (1,2,3):
+            data=self.client.get(url,{"page":page,"page_size":10}).json()["data"]
+            self.assertEqual(data["pagination"]["total"],25)
+            self.assertEqual(data["pagination"]["total_pages"],3)
+            seen.update((e["type"],e["resource_id"]) for e in data["items"])
+        self.assertEqual(len(seen),25)
+
     def test_shared_relations_audit(self):
         self.client.force_authenticate(user=self.superuser)
         response = self.client.get(

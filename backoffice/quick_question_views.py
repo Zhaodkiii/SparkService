@@ -1,5 +1,6 @@
 """快捷问题配置与生成记录后台接口（BACKOFFICE-CONVERSATION-000001）。"""
 
+from backoffice.query import pagination
 from django.core.paginator import Paginator
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
@@ -8,7 +9,7 @@ from django.utils.dateparse import parse_datetime
 from rest_framework import status
 from rest_framework.views import APIView
 
-from common.permissions import SuperAdminOnlyPermission
+from shared.permissions import SuperAdminOnlyPermission
 from common.response import success_response
 from medical.models import ChatGuideGeneratedQuestionRecord, ChatGuideQuickQuestionConfig
 
@@ -22,8 +23,7 @@ from backoffice.quick_question_serializers import (
 
 
 def _paginate(queryset, request, default_page_size: int = 20):
-    page = max(int(request.query_params.get("page", "1")), 1)
-    page_size = min(max(int(request.query_params.get("page_size", str(default_page_size))), 1), 100)
+    page, page_size = pagination(request, default_page_size)
     paginator = Paginator(queryset, page_size)
     page_obj = paginator.get_page(page)
     return page_obj, page_size, paginator

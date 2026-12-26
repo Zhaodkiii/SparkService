@@ -5,6 +5,9 @@
 | Django API | http://127.0.0.1:2026/ |
 | 管理前端 | http://localhost:6018/ |
 | 开放前端 | http://localhost:2028/ |
+| 旅行本地站 | http://127.0.0.1:6028/ |
+
+后台与开放站使用 pnpm，旅行本地站使用 npm 和 package-lock.json。启用 DIARY_PRESETS_LOCAL_PROCESSOR_ENABLED 时还启动模板处理器。旅行本地站不进入默认发版包。首次迁移后运行 `python manage.py seed_admin_rbac` 初始化后台权限。
 
 ## 命令
 

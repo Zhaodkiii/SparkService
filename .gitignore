@@ -1,7 +1,7 @@
 # Secrets（含密钥，切勿提交）
 .env
-chat-web/.env.local
-chat-web/.env.*.local
+web/chat/.env.local
+web/chat/.env.*.local
 apns_keys/
 
 # macOS
@@ -34,11 +34,11 @@ run/
 scripts/**/.pids/
 
 # chat-web build / deps
-chat-web/node_modules/
-chat-web/.next/
-chat-web/test-results/
-chat-web/playwright-report/
-chat-web/tsconfig.tsbuildinfo
+web/chat/node_modules/
+web/chat/.next/
+web/chat/test-results/
+web/chat/playwright-report/
+web/chat/tsconfig.tsbuildinfo
 
 # Logs
 logs/
@@ -56,3 +56,10 @@ tmp/
 # Editor swap
 *.swp
 *~
+
+# Local overrides for every Web project
+web/*/.env.*.local
+web/*/node_modules/
+web/*/dist/
+.ruff_cache/
+.pytest_cache/

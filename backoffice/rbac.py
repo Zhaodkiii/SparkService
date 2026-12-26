@@ -1,3 +1,4 @@
+from django.conf import settings
 from collections import defaultdict
 
 from backoffice.models import AdminPermission, AdminRole, AdminUserRole
@@ -24,12 +25,25 @@ def get_user_permission_codes(user_id: int) -> list[str]:
     )
 
 
+def effective_permission_codes(user):
+    return set(get_user_permission_codes(user.pk)) | {
+        code for code in user.get_all_permissions() if code.partition(".")[0] in settings.ADMIN_TRAVEL_LABELS
+    }
+
+
 def has_permission_code(user_id: int, code: str) -> bool:
-    if not code:
-        return True
+    if not code or not user_id:
+        return False
+    if code.partition(".")[0] in settings.ADMIN_TRAVEL_LABELS:
+        from django.contrib.auth import get_user_model
+        user = get_user_model().objects.filter(pk=user_id,is_active=True,is_staff=True).first()
+        if user and user.has_perm(code):
+            return True
     return AdminPermission.objects.filter(
         code=code,
         is_active=True,
+        permission_roles__role__role_users__user__is_staff=True,
+        permission_roles__role__role_users__user__is_active=True,
         permission_roles__role__role_users__user_id=user_id,
         permission_roles__role__is_active=True,
     ).exists()
@@ -72,7 +86,7 @@ def get_user_menu_tree(user_id: int) -> list[dict]:
 
 
 def bootstrap_admin_permissions() -> None:
-    role, _ = AdminRole.objects.get_or_create(
+    role, new_role = AdminRole.objects.get_or_create(
         code="super_admin",
         defaults={"name": "Super Admin", "description": "Full access"},
     )
@@ -220,6 +234,8 @@ def bootstrap_admin_permissions() -> None:
         ("menu:content:sync", "批量同步到生产", "menu", "/content/sync", "menu:content"),
         ("menu:customizations", "专属定制", "menu", "/diary-customizations", ""),
         ("menu:customization-packages", "数字定制套餐", "menu", "/diary-customizations/packages", ""),
+        ("menu:billing", "内容定价与使用权益", "menu", "/billing", ""),
+        ("menu:billing:transactions", "交易中心", "menu", "/billing/transactions", ""),
         ("menu:print-orders", "印制订单", "menu", "/print-orders", ""),
         ("menu:print-payments", "支付管理", "menu", "/print-payments", ""),
         ("menu:print-coupons", "印制优惠券", "menu", "/print-coupons", ""),
@@ -246,8 +262,24 @@ def bootstrap_admin_permissions() -> None:
 
     from backoffice.models import AdminPermission, AdminRolePermission
 
+    # Register assignable operations without changing any existing role grants.
+    business_codes = {
+        "billing": {"view_pricing":"查看定价", "change_pricing_draft":"修改定价草稿", "publish_pricing":"发布定价", "view_transactions":"查看交易", "resolve_refund":"处理退款"},
+        "diary_presets": {"change_template":"管理模板和定制"},
+        "material_library": {f"{action}_materiallibrary":label+"素材库" for action,label in (("view","查看"),("change","编辑"),("publish","发布"),("takedown","下架"),("delete","删除"),("sync","同步"))},
+        "print_orders": {
+            "change_order":"管理印制订单", "download_order":"下载生产文件", "refund_order":"印制退款",
+            "view_paymentattempt":"查看支付", "query_payment":"查询支付", "change_paymentchannel":"配置支付渠道",
+            "add_printcoupon":"发放印制优惠券","view_printcoupon":"查看印制优惠券","change_printcampaign":"管理印制活动",
+            "add_printcampaign":"创建印制活动","change_printenrollment":"管理参与用户",
+        },
+    }
+    for app, operations in business_codes.items():
+        for operation, label in operations.items():
+            AdminPermission.objects.get_or_create(code=f"{app}.{operation}", defaults={"name": label, "permission_type":"api", "is_active":True})
+
     for code, name, ptype, path, parent_code in defaults:
-        permission, _ = AdminPermission.objects.get_or_create(
+        permission, new_permission = AdminPermission.objects.get_or_create(
             code=code,
             defaults={
                 "name": name,
@@ -257,4 +289,5 @@ def bootstrap_admin_permissions() -> None:
                 "is_active": True,
             },
         )
-        AdminRolePermission.objects.get_or_create(role=role, permission=permission)
+        if new_role or new_permission:
+            AdminRolePermission.objects.get_or_create(role=role, permission=permission)

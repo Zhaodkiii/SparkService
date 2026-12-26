@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from backoffice.query import pagination
 from django.contrib.auth import get_user_model
 from django.core.paginator import Paginator
 from django.db.models import BooleanField, Case, Count, Exists, IntegerField, Max, OuterRef, Q, Subquery, Value, When
@@ -13,7 +14,7 @@ from rest_framework import status
 from rest_framework.views import APIView
 
 from chat_sync.models import ChatMessage, ChatMessageBlock, ChatThread
-from common.permissions import SuperAdminOnlyPermission
+from shared.permissions import SuperAdminOnlyPermission
 from common.response import success_response
 
 from backoffice.audit import write_audit_log
@@ -36,8 +37,7 @@ User = get_user_model()
 
 
 def _paginate(queryset, request, default_page_size: int = 20):
-    page = max(int(request.query_params.get("page", "1")), 1)
-    page_size = min(max(int(request.query_params.get("page_size", str(default_page_size))), 1), 100)
+    page, page_size = pagination(request, default_page_size)
     paginator = Paginator(queryset, page_size)
     page_obj = paginator.get_page(page)
     return page_obj, page_size, paginator

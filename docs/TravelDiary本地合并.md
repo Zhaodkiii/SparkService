@@ -7,7 +7,7 @@
 
 ## 1. 项目入口
 
-在 Reference/SparkService 维护一套 Django 项目、迁移图、用户模型、后台和任务注册。管理后台源码位于 backoffice-web，public-web 承载面向访客的旅行页面。预设处理、字体处理等工作进程仍有独立依赖。
+在 Reference/SparkService 维护一套 Django 项目、迁移图、用户模型、后台和任务注册。管理后台源码位于 web/admin，web/public 承载面向访客的旅行页面。预设处理、字体处理等工作进程仍有独立依赖。
 
 | 业务 | 并入的 Django 应用 | 客户端入口，前缀 /api/v1/ |
 | --- | --- | --- |
@@ -71,8 +71,8 @@ DJANGO_SETTINGS_MODULE=SparkService.test_settings .venv/bin/python manage.py tes
 
 ## 4. 数据演练和验收边界
 
-1. import_travel_accounts 读取 accounts/fixtures/travel_accounts_synthetic.json，默认仅预演。显式 --apply 后写入用户、资料、身份、设备凭证与可信设备共 5 条，再执行跳过 5 条。TravelImportMap 记录来源、目标和摘要。身份缺失或冲突需人工核对。
-2. import_travel_snapshot 读取 billing/fixtures/travel_wallet_synthetic.json，先检查模型字段和项目，再根据映射重绑账号。首次写入 2 条，重跑 2 条保持不变。用例覆盖源账号主键碰巧与健康账号相同、错误归属、目标被修改和禁入临时会话。
+1. import_travel_accounts 读取 shared/accounts/fixtures/travel_accounts_synthetic.json，默认仅预演。显式 --apply 后写入用户、资料、身份、设备凭证与可信设备共 5 条，再执行跳过 5 条。TravelImportMap 记录来源、目标和摘要。身份缺失或冲突需人工核对。
+2. import_travel_snapshot 读取 products/travel/billing/fixtures/travel_wallet_synthetic.json，先检查模型字段和项目，再根据映射重绑账号。首次写入 2 条，重跑 2 条保持不变。用例覆盖源账号主键碰巧与健康账号相同、错误归属、目标被修改和禁入临时会话。
 3. 只在专用测试设置和临时库运行。禁止把生产整库直接作为输入。尚未核对历史 JSON 内嵌 ID、共享附件、历史账本与订单余额、既有种子主键冲突及未完成任务。真实迁移前应逐表制定转换规则、对账和回滚验证。
 
 | 验证范围 | 本轮结果 |

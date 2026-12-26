@@ -4,6 +4,7 @@ import logging
 import time
 from functools import wraps
 
+from backoffice.query import pagination
 from django.utils import timezone
 from rest_framework import status
 
@@ -26,8 +27,7 @@ def medical_data_meta(*, duration_ms: int, cache_hit: bool = False, stats_status
 
 
 def paginate_params(request, default_page_size: int = 20) -> tuple[int, int]:
-    page = max(int(request.query_params.get("page", "1")), 1)
-    page_size = min(max(int(request.query_params.get("page_size", str(default_page_size))), 1), MAX_PAGE)
+    page, page_size = pagination(request, default_page_size)
     if page > MAX_PAGE_NUMBER:
         raise ValueError("page_out_of_range")
     return page, page_size

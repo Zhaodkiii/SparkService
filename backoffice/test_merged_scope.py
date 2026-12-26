@@ -52,6 +52,21 @@ class MergedScopeTests(TestCase):
             self.assertEqual(r.status_code, 403)
         self.assertFalse(NotificationCampaign.objects.exists())
 
+    def test_campaign_replay_across_admin_routes(self):
+        body = {
+            "bundle_id": TRAVEL, "user_id": self.travel.pk, "channels": ["email"],
+            "title": "first", "body": "body",
+        }
+        for prefix in (NOTIFY, API):
+            response = self.api.post(prefix + "notifications/send/", body, format="json",
+                                     HTTP_X_REQUEST_ID="campaign-retry")
+            self.assertEqual(response.status_code, 201, response.data)
+        response = self.api.post(NOTIFY + "notifications/send/", dict(body, title="changed"),
+                                 format="json", HTTP_X_REQUEST_ID="campaign-retry")
+        self.assertEqual(response.status_code, 409, response.data)
+        self.assertEqual(NotificationCampaign.objects.count(), 1)
+        self.assertEqual(AudienceSnapshot.objects.count(), 1)
+
     def test_scoped_campaign(self):
         r = self.api.post(NOTIFY + "notifications/send/", {
             "bundle_id": TRAVEL, "filters": {"only_enabled": False},

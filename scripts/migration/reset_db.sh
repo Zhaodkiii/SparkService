@@ -51,7 +51,7 @@ usage() {
   3. 运行 manage.py makemigrations + migrate
 
 以下目录在迁移清理时会被跳过（绝不触碰）:
-  .venv/  .git/  node_modules/  backoffice-web/  .pytest_cache/  .idea/
+  .venv/  .git/  node_modules/  web/  .pytest_cache/  .idea/
 EOF
 }
 
@@ -142,7 +142,7 @@ FIND_PRUNE=(
     -path "$BASE_DIR/.venv" -o -path "$BASE_DIR/.venv/*" \
     -o -path "$BASE_DIR/.git" -o -path "$BASE_DIR/.git/*" \
     -o -path "$BASE_DIR/node_modules" -o -path "$BASE_DIR/node_modules/*" \
-    -o -path "$BASE_DIR/backoffice-web" -o -path "$BASE_DIR/backoffice-web/*" \
+    -o -path "$BASE_DIR/web" -o -path "$BASE_DIR/web/*" \
     -o -path "$BASE_DIR/.pytest_cache" -o -path "$BASE_DIR/.pytest_cache/*" \
     -o -path "$BASE_DIR/.idea" -o -path "$BASE_DIR/.idea/*" \
   \) -prune -o

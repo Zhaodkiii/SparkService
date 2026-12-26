@@ -2,7 +2,7 @@ import json
 from unittest.mock import patch
 from django.http import JsonResponse
 from django.test import SimpleTestCase, RequestFactory
-from common.middleware.catalog_cache import CatalogConditionalGetMiddleware
+from infrastructure.cache.catalog import CatalogConditionalGetMiddleware
 
 
 class CatalogCacheTests(SimpleTestCase):
@@ -22,7 +22,7 @@ class CatalogCacheTests(SimpleTestCase):
         request = getattr(self.factory, method)(path, **headers)
         return CatalogConditionalGetMiddleware(view)(request)
 
-    @patch('common.middleware.catalog_cache.time.time', return_value=1201)
+    @patch('infrastructure.cache.catalog.time.time', return_value=1201)
     def test_signature_churn_304_but_rights_change_200(self, clock):
         first = self.response()
         self.body['items'][0].update(url='https://a.aliyuncs.com/a?Expires=950&Signature=new', expires_at='new')
@@ -34,12 +34,12 @@ class CatalogCacheTests(SimpleTestCase):
         self.assertEqual(self.response(etag=first['ETag']).status_code, 200)
 
     def test_window_rotates_before_signed_url_expiry(self):
-        with patch('common.middleware.catalog_cache.time.time', return_value=1201):
+        with patch('infrastructure.cache.catalog.time.time', return_value=1201):
             first = self.response()
-        with patch('common.middleware.catalog_cache.time.time', return_value=1801):
+        with patch('infrastructure.cache.catalog.time.time', return_value=1801):
             self.assertEqual(self.response(etag=first['ETag']).status_code, 200)
 
-    @patch('common.middleware.catalog_cache.time.time', return_value=1201)
+    @patch('infrastructure.cache.catalog.time.time', return_value=1201)
     def test_account_query_and_billing_isolation(self, clock):
         first = self.response(HTTP_AUTHORIZATION='Bearer a', HTTP_X_BILLING_SESSION='one')
         self.assertEqual(self.response(etag=first['ETag'], HTTP_AUTHORIZATION='Bearer b').status_code, 200)

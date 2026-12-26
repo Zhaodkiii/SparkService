@@ -8,9 +8,9 @@ SRC_DIR="${SRC_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 # 服务器模板目录（存放部署脚本等）
 SERVER_TEMPLATE_DIR="${SERVER_TEMPLATE_DIR:-$(cd "$SRC_DIR/.." && pwd)/2026}"
 # 前端后台目录
-FRONTEND_DIR="${FRONTEND_DIR:-$SRC_DIR/backoffice-web}"
+FRONTEND_DIR="${FRONTEND_DIR:-$SRC_DIR/web/admin}"
 # 开放端前端目录（承载分享、内容等公开页面）
-OPEN_WEB_DIR="${OPEN_WEB_DIR:-$SRC_DIR/open-web}"
+OPEN_WEB_DIR="${OPEN_WEB_DIR:-$SRC_DIR/web/open}"
 # 远程服务器地址（用户名@IP）
 REMOTE_HOST="${REMOTE_HOST:-root@39.106.39.110}"
 # 远程服务器部署根目录
@@ -51,6 +51,8 @@ PKG_PATH="/tmp/$PKG_NAME"
 EXCLUDES=(
   --exclude ".git"
   --exclude ".env"
+  --exclude ".env.*"
+  --exclude "/web/"
   --exclude ".idea"
   --exclude ".vscode"
   --exclude ".venv"
@@ -60,11 +62,11 @@ EXCLUDES=(
   --exclude ".DS_Store"
   --exclude "**/.DS_Store"
   --exclude "node_modules"
-  --exclude "backoffice-web/node_modules"
-  --exclude "backoffice-web/dist"
+  --exclude "web/admin/node_modules"
+  --exclude "web/admin/dist"
   --exclude "share-web"
-  --exclude "open-web/node_modules"
-  --exclude "open-web/dist"
+  --exclude "web/open/node_modules"
+  --exclude "web/open/dist"
   --exclude "logs"
   --exclude "run"
   --exclude "media"
