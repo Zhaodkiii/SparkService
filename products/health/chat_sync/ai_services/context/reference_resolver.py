@@ -23,9 +23,9 @@ class ResolvedSource:
     metadata: dict[str, Any]
 
 
-def resolve_references(*, user, thread, references: list[dict[str, Any]], attachments: list[dict[str, Any]]) -> tuple[ResolvedSource, ...]:
+def resolve_references(*, user, thread, references: list[dict[str, Any]], attachments: list[dict[str, Any]], use_profile: bool = True) -> tuple[ResolvedSource, ...]:
     sources: list[ResolvedSource] = []
-    member_id = thread.member_id
+    member_id = thread.member_id if use_profile else None
     if member_id is not None:
         sources.append(_resolve_member(user, member_id))
     for reference in references:

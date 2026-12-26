@@ -148,10 +148,17 @@ class WrappedModelViewSet(viewsets.ModelViewSet):
             self._ensure_member_create_access(member.id)
         serializer.save(user=self.request.user)
 
+    def _check_member_edit_scope(self, serializer):
+        # Check the stored owner even if a different destination is supplied.
+        current_id = getattr(serializer.instance, "member_id", None)
+        if current_id is not None:
+            self._ensure_member_edit_access(current_id)
+        destination = serializer.validated_data.get("member")
+        if destination is not None and destination.pk != current_id:
+            self._ensure_member_edit_access(destination.pk)
+
     def perform_update(self, serializer):
-        member = serializer.validated_data.get("member") or getattr(serializer.instance, "member", None)
-        if member is not None:
-            self._ensure_member_edit_access(member.id)
+        self._check_member_edit_scope(serializer)
         apply_archive_state_to_validated_data(serializer)
         serializer.save()
 
@@ -1494,9 +1501,7 @@ class MedicationPlanViewSet(WrappedModelViewSet):
         )
 
     def perform_update(self, serializer):
-        member = serializer.validated_data.get("member") or getattr(serializer.instance, "member", None)
-        if member is not None:
-            self._ensure_member_edit_access(member.id)
+        self._check_member_edit_scope(serializer)
         apply_archive_state_to_validated_data(serializer)
         plan = serializer.save()
         schedule_medication_plan_health_notification(

@@ -27,17 +27,18 @@ logger = logging.getLogger(__name__)
 class _MemberExamArchiveBaseAPI(APIView):
     permission_classes = [IsAuthenticated]
 
-    def _resolve_member(self, request, member_id: int) -> Member | None:
+    def _resolve_member(self, request, member_id: int, *, writing=False) -> Member | None:
         try:
-            binding = MemberPermissionGate.require_access(user=request.user, member_id=member_id)
+            require = MemberPermissionGate.require_edit if writing else MemberPermissionGate.require_access
+            binding = require(user=request.user, member_id=member_id)
             return binding.member
         except PermissionError:
             return None
         except Member.DoesNotExist:
             return None
 
-    def _resolve_report(self, member: Member, report_id: int | None) -> HealthExamReport | None:
-        if not report_id:
+    def _resolve_report(self, member: Member, report_id: int | str | None) -> HealthExamReport | None:
+        if type(report_id) not in (str, int) or not str(report_id).isdecimal() or len(str(report_id)) > 18:
             return None
         return (
             HealthExamReport.objects.filter(
@@ -97,7 +98,7 @@ class MemberExamArchivePreviewAbnormalItemsAPI(_MemberExamArchiveBaseAPI):
         if not report_id:
             return error_response(msg="health_exam_report_id_required", code=-1, status_code=status.HTTP_400_BAD_REQUEST)
 
-        report = self._resolve_report(member, int(report_id))
+        report = self._resolve_report(member, report_id)
         if report is None:
             return error_response(msg="report_not_found", code=-1, status_code=status.HTTP_404_NOT_FOUND)
 
@@ -124,7 +125,7 @@ class MemberExamArchiveConfirmedAbnormalItemsAPI(_MemberExamArchiveBaseAPI):
 
     @transaction.atomic
     def post(self, request, member_id: int):
-        member = self._resolve_member(request, member_id)
+        member = self._resolve_member(request, member_id, writing=True)
         if member is None:
             return error_response(msg="permission_denied", code=-1, status_code=status.HTTP_403_FORBIDDEN)
 
@@ -133,7 +134,9 @@ class MemberExamArchiveConfirmedAbnormalItemsAPI(_MemberExamArchiveBaseAPI):
         if not isinstance(abnormal_items, list):
             return error_response(msg="invalid_abnormal_items", code=-1, status_code=status.HTTP_400_BAD_REQUEST)
 
-        report = self._resolve_report(member, int(report_id)) if report_id else None
+        report = self._resolve_report(member, report_id) if report_id else None
+        if report_id is not None and report is None:
+            return error_response(msg="report_not_found", status_code=404)
         record = save_confirmed_abnormal_items(
             user=request.user,
             member=member,
@@ -170,7 +173,7 @@ class MemberExamArchiveAIPlanAPI(_MemberExamArchiveBaseAPI):
 
     @transaction.atomic
     def post(self, request, member_id: int):
-        member = self._resolve_member(request, member_id)
+        member = self._resolve_member(request, member_id, writing=True)
         if member is None:
             return error_response(msg="permission_denied", code=-1, status_code=status.HTTP_403_FORBIDDEN)
 
@@ -179,8 +182,8 @@ class MemberExamArchiveAIPlanAPI(_MemberExamArchiveBaseAPI):
             return error_response(msg="invalid_mode", code=-1, status_code=status.HTTP_400_BAD_REQUEST)
 
         report_id = request.data.get("health_exam_report_id")
-        report = self._resolve_report(member, int(report_id)) if report_id else None
-        if mode == "report_based" and report is None:
+        report = self._resolve_report(member, report_id) if report_id else None
+        if (mode == "report_based" or report_id is not None) and report is None:
             return error_response(msg="report_not_found", code=-1, status_code=status.HTTP_400_BAD_REQUEST)
 
         selected_abnormal_items = request.data.get("selected_abnormal_items")

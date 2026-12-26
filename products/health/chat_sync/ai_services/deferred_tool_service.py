@@ -54,6 +54,8 @@ class DeferredToolService:
         run = ChatRun.objects.select_for_update().select_related("thread").get(pk=run.pk)
         if str(run.thread_id) != str(thread_id):
             raise cls._error("chat_thread_run_mismatch", 40994, 409)
+        if (run.request_snapshot.get("run_options") or {}).get("use_profile") is False:
+            raise cls._error("chat_deferred_tool_not_available")
         if run.is_terminal:
             raise cls._error("chat_run_not_active", 40995, 409)
         try:

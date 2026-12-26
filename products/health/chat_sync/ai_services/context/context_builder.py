@@ -46,8 +46,15 @@ class UnifiedChatContext:
 
 def build_context_for_run(run_id) -> UnifiedChatContext:
     run = ChatRun.objects.select_related("thread", "user_message", "context_parent_message").get(pk=run_id)
+    snapshot = run.request_snapshot or {}
+    use_profile = (snapshot.get("run_options") or {}).get("use_profile", True)
+    if use_profile and snapshot.get("member_id", run.thread.member_id) != run.thread.member_id:
+        raise ContextBuildError("chat_context_member_changed", "member changed after submission")
+    if not use_profile and snapshot.get("references"):
+        raise ContextBuildError("chat_context_reference_invalid", "profile disabled")
     try:
         source_rows = resolve_references(
+            use_profile=use_profile,
             user=run.user,
             thread=run.thread,
             references=(run.request_snapshot or {}).get("references") or [],
@@ -64,7 +71,11 @@ def build_context_for_run(run_id) -> UnifiedChatContext:
     client_capabilities = client_snapshot.get("client_tools") or []
     client_tool_names = [item.get("name") if isinstance(item, dict) else str(item) for item in client_capabilities]
     existing_snapshot = ChatTurnContextSnapshot.objects.filter(run=run).first()
-    if existing_snapshot is not None:
+    if not use_profile:
+        # No implicit memories, deferred tools or tools enabled in a prior turn.
+        tool_manifest, tool_manifest_source, tool_manifest_filtered = [], [], []
+        tool_manifest_hash = ""
+    elif existing_snapshot is not None:
         tool_manifest = list(existing_snapshot.tool_manifest or [])
         tool_manifest_source = list(existing_snapshot.tool_manifest_source or [])
         tool_manifest_filtered = list(existing_snapshot.tool_manifest_filtered or [])
@@ -98,6 +109,9 @@ def build_context_for_run(run_id) -> UnifiedChatContext:
     language = prefs.language or "zh-CN"
     parent = run.context_parent_message
     rows = run.thread.messages.filter(tombstone=False, role__in=["user", "assistant"])
+    if not use_profile:
+        # History and its summary may contain previously authorized records.
+        rows = rows.none()
     if parent is not None:
         rows = rows.filter(created_at__lte=parent.created_at)
         if parent.role == "user":
@@ -142,9 +156,9 @@ def build_context_for_run(run_id) -> UnifiedChatContext:
     ]
     persona = prefs.persona if isinstance(prefs.persona, dict) else {}
     persona_text = str(persona.get("custom_text") or "").strip()[:4000]
-    if persona_text:
+    if persona_text and use_profile:
         blocks.append(PromptBlock("persona_style", persona_text, 50, True))
-    if run.thread.member_id:
+    if use_profile and run.thread.member_id:
         member_source = next((item for item in source_rows if item.source_type == "member"), None)
         if member_source:
             blocks.append(PromptBlock("member_context", member_source.content, 60, True))

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import uuid
+from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 
 from chat_sync.ai_models import ChatThreadPreferences, ChatTurnContextSnapshot
-from chat_sync.ai_services.context.context_builder import build_context_for_run
+from chat_sync.ai_services.context.context_builder import ContextBuildError, build_context_for_run
 from chat_sync.ai_services.run_service import RunService
 from chat_sync.models import ChatThread
 from chat_sync.tests.run_factory import canonical_run_payload
@@ -26,6 +27,29 @@ class ContextBuilderTests(TestCase):
             **extra,
         )
         return RunService.create_run(user=self.user, thread_id=self.thread.id, payload=payload, idempotency_key=str(uuid.uuid4())).run
+
+    def test_explicit_profile_opt_out_has_no_implicit_sources_or_prior_context(self):
+        previous = self._run("private text")
+        RunService.claim_mock(run_id=previous.id, expected_generation=1)
+        RunService.finalize_mock(run_id=previous.id, status="completed")
+        self.thread.member_id = 123
+        self.thread.save(update_fields=["member_id"])
+        with patch("chat_sync.ai_services.context.reference_resolver._resolve_member") as load:
+            current = self._run("new question", run_options={"use_profile": False})
+            context = build_context_for_run(current.id)
+            load.assert_not_called()
+        self.assertNotIn("private text", str(context.messages))
+        self.assertEqual(context.sources, ())
+        self.assertEqual(context.tool_manifest, ())
+        self.assertIsNone(current.request_snapshot["member_id"])
+
+    def test_changed_member_rejected_before_queued_turn_builds(self):
+        run = self._run()
+        self.thread.member_id = 123
+        self.thread.save(update_fields=["member_id"])
+        with self.assertRaises(ContextBuildError) as exc:
+            build_context_for_run(run.id)
+        self.assertEqual(exc.exception.code, "chat_context_member_changed")
 
     def test_builds_stable_messages_and_snapshot(self):
         run = self._run("请总结一下")

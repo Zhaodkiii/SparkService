@@ -53,6 +53,12 @@ class CreateRunSerializer(serializers.Serializer):
         if run_options.get("attachments") is not None and not attrs.get("attachments"):
             attrs["attachments"] = run_options["attachments"]
 
+        if "use_profile" in run_options:
+            if type(run_options["use_profile"]) is not bool:
+                raise serializers.ValidationError({"run_options": "use_profile_must_be_boolean"})
+            if not run_options["use_profile"] and attrs.get("references"):
+                raise serializers.ValidationError({"references": "profile_disabled"})
+
         input_message = attrs["input_message"]
         attrs["client_message_id"] = input_message["client_message_id"]
         if not input_message.get("blocks"):

@@ -1,6 +1,7 @@
 from django.urls import include, path
 from rest_framework.routers import DefaultRouter
 
+from medical.member_care_views import MemberMetricsAPI, MemberRecheckPlanDetailAPI, MemberRecheckPlansAPI
 from medical.exam_archive_views import (
     MemberExamArchiveAIPlanAPI,
     MemberExamArchiveConfirmedAbnormalItemsAPI,
@@ -84,6 +85,9 @@ router.register("member-module-settings", MemberModuleSettingViewSet, basename="
 router.register("resources", UnifiedMedicalResourceViewSet, basename="medical-unified-resources")
 
 urlpatterns = [
+    path("members/<int:member_id>/metrics/", MemberMetricsAPI.as_view(), name="medical-member-metrics"),
+    path("members/<int:member_id>/recheck-plans/", MemberRecheckPlansAPI.as_view(), name="medical-recheck-plans"),
+    path("members/<int:member_id>/recheck-plans/<int:plan_id>/", MemberRecheckPlanDetailAPI.as_view(), name="medical-recheck-plan"),
     path("", include(router.urls)),  # ViewSet：成员/病例/药箱/处方/用药计划等资源 CRUD 与统一 resources 入口
     path("member-bindings/<int:pk>/", MemberBindingViewSet.as_view({"patch": "partial_update", "delete": "destroy"}), name="medical-member-bindings-detail"),  # 更新或删除成员绑定
     path("members/<int:member_id>/share-ticket/", MemberShareTicketCreateAPI.as_view(), name="medical-member-share-ticket"),  # 生成成员分享票据（二维码/附近分享）

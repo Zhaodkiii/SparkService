@@ -363,6 +363,12 @@ class RunService:
                 if requested_parent is None:
                     raise cls._api_error("chat_context_reference_invalid", 40094, 400, {"field": "context_parent_message_id"})
                 context_parent = requested_parent
+            # Bind accepted turns to their member even if sync changes the
+            # thread while this run waits for a worker. Regeneration copies it.
+            use_profile = (snapshot.get("run_options") or {}).get("use_profile", True)
+            if type(use_profile) is not bool or (not use_profile and snapshot["references"]):
+                raise cls._api_error("chat_context_reference_invalid", 40094, 400)
+            snapshot["member_id"] = thread.member_id if use_profile else None
             snapshot["preferences_revision"] = frozen_revision
             snapshot["preferences"] = frozen_preferences
             snapshot["context_parent_message_id"] = context_parent.id if context_parent else None

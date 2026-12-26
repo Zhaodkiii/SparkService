@@ -1207,3 +1207,30 @@ class ChatGuideGeneratedQuestionRecord(models.Model):
 
     def __str__(self):
         return f"guide_question:member={self.member_id}:{self.title}"
+
+
+class MemberRecheckPlan(MedicalBaseModel):
+    """独立复查预约，不要求患者已有病历或体检报告。日期按当地日历保存。"""
+
+    class Interval(models.TextChoices):
+        ONCE = "once"
+        DAY = "day"
+        WEEK = "week"
+        MONTH = "month"
+
+    member = models.ForeignKey(Member, related_name="recheck_plans", on_delete=models.CASCADE)
+    request_id = models.UUIDField()
+    title = models.CharField(max_length=128)
+    department = models.CharField(max_length=64, blank=True, default="")
+    start_date = models.DateField()
+    interval_unit = models.CharField(max_length=8, choices=Interval.choices, default=Interval.ONCE)
+    interval_count = models.PositiveSmallIntegerField(default=1)
+    reminder_days = models.PositiveSmallIntegerField(default=0)
+    note = models.CharField(max_length=50, blank=True, default="")
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["user", "member", "request_id"], name="medical_recheck_request"),
+        ]
+        indexes = [models.Index(fields=["member", "is_deleted", "start_date"])]
